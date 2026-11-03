@@ -7,6 +7,8 @@ Implements:
 - Building wake/downwash modifications (Schulman-Scire, uniform-wind mode)
 - Multi-source linear superposition
 - Pasquill-Gifford stability parameters
+- Gravitational settling: tilted plume axis plus dry-deposition source
+  depletion, both evaluated on the travel time along the plume axis
 """
 
 import numpy as np
@@ -52,6 +54,36 @@ def dispersion_sigmas(
     return sigma_y, sigma_z
 
 
+def settling_profile(s, tau, H, v_s, stability_class="D"):
+    """Tilted-plume height and source-depletion fraction along a plume axis.
+
+    s: along-axis distance (m, increasing from 0); tau: travel time to each s
+    (s). The axis sinks at the settling velocity, H_eff = max(H - v_s*tau, 0).
+    Grains reaching the ground are removed at the dry-deposition flux
+    v_s*C(z=0), which for the reflected Gaussian depletes the plume as
+        d ln Q / d tau = -v_s * sqrt(2/pi) / sigma_z * exp(-H_eff^2 / 2 sigma_z^2).
+    Returns (H_eff, depletion) arrays matching s.
+    """
+    s = np.asarray(s, dtype=float)
+    tau = np.asarray(tau, dtype=float)
+    if v_s <= 0.0:
+        return np.full_like(s, H), np.ones_like(s)
+    H_eff = np.maximum(H - v_s * tau, 0.0)
+    _, sz = dispersion_sigmas(s, stability_class)
+    rate = v_s * np.sqrt(2.0 / np.pi) / sz * np.exp(-0.5 * H_eff**2 / sz**2)
+    loss = np.concatenate(([0.0], np.cumsum(0.5 * (rate[1:] + rate[:-1]) * np.diff(tau))))
+    return H_eff, np.exp(-loss)
+
+
+def _straight_settling(x_prime, wind_speed, H, v_s, stability_class):
+    """settling_profile on a 1 m table along a straight axis, interpolated to x_prime."""
+    if v_s <= 0.0:
+        return np.full_like(x_prime, H), np.ones_like(x_prime)
+    s = np.arange(0.0, float(np.max(x_prime)) + 2.0, 1.0)
+    H_eff, dep = settling_profile(s, s / wind_speed, H, v_s, stability_class)
+    return np.interp(x_prime, s, H_eff), np.interp(x_prime, s, dep)
+
+
 def gaussian_plume(
     x_grid: np.ndarray,
     y_grid: np.ndarray,
@@ -63,12 +95,16 @@ def gaussian_plume(
     source_height: float = 5.0,
     receptor_height: float = 1.5,
     stability_class: str = "D",
+    settling_velocity: float = 0.0,
 ) -> np.ndarray:
     """
     Steady-state Gaussian plume concentration at receptor grid points.
 
-    C(x,y) = Q / (2π·u·σ_y·σ_z) * exp(-y'^2 / 2σ_y^2) *
-             [exp(-(z-H)^2 / 2σ_z^2) + exp(-(z+H)^2 / 2σ_z^2)]
+    C(x,y) = Q·D(x') / (2π·u·σ_y·σ_z) * exp(-y'^2 / 2σ_y^2) *
+             [exp(-(z-H_eff)^2 / 2σ_z^2) + exp(-(z+H_eff)^2 / 2σ_z^2)]
+
+    with H_eff and the depletion fraction D from settling_profile (both
+    reduce to H and 1 when settling_velocity is 0).
 
     Parameters:
         x_grid, y_grid: 2D coordinate meshgrids (meters)
@@ -79,6 +115,7 @@ def gaussian_plume(
         source_height: effective emission height (m)
         receptor_height: breathing zone height (m), default 1.5m
         stability_class: Pasquill-Gifford class A-F
+        settling_velocity: grain settling velocity v_s (m/s)
     """
     if wind_speed < 0.5:
         wind_speed = 0.5
@@ -108,7 +145,8 @@ def gaussian_plume(
 
     # Gaussian plume formula
     z = receptor_height
-    H = source_height
+    H, depletion = _straight_settling(
+        x_prime[mask], wind_mag, source_height, settling_velocity, stability_class)
 
     lateral = np.exp(-0.5 * (y_prime[mask] ** 2) / (sigma_y**2))
     vertical = np.exp(-0.5 * ((z - H) ** 2) / (sigma_z**2)) + np.exp(
@@ -116,7 +154,7 @@ def gaussian_plume(
     )
 
     denom = 2.0 * np.pi * wind_mag * sigma_y * sigma_z
-    concentration[mask] = (emission_rate / denom) * lateral * vertical
+    concentration[mask] = (emission_rate * depletion / denom) * lateral * vertical
 
     return concentration
 
@@ -178,6 +216,7 @@ def gaussian_plume_with_downwash(
     receptor_height: float = 1.5,
     stability_class: str = "D",
     cavity_cap: float = 500.0,
+    settling_velocity: float = 0.0,
 ) -> np.ndarray:
     """
     Gaussian plume with building wake modifications.
@@ -256,7 +295,8 @@ def gaussian_plume_with_downwash(
             )
 
     z = receptor_height
-    H = source_height
+    H, depletion = _straight_settling(
+        x_masked, wind_mag, source_height, settling_velocity, stability_class)
 
     lateral = np.exp(-0.5 * (y_prime[mask] ** 2) / (sigma_y**2))
     vertical = np.exp(-0.5 * ((z - H) ** 2) / (sigma_z**2)) + np.exp(
@@ -264,7 +304,7 @@ def gaussian_plume_with_downwash(
     )
 
     denom = 2.0 * np.pi * wind_mag * sigma_y * sigma_z
-    plume_values = (emission_rate / denom) * lateral * vertical
+    plume_values = (emission_rate * depletion / denom) * lateral * vertical
 
     # Override cavity zones with each responsible building's uniform value.
     if np.any(wake_mask):
@@ -289,8 +329,9 @@ def superpose_sources(
     Linear superposition of all active pollen sources.
     C_total(x,y) = Σ C_i(x,y)
 
-    flora_matrix: N×8 array with columns:
-        [x, y, Q_base, potency_weight, start_day, end_day, peak_day, sigma_t]
+    flora_matrix: N×9 array with columns:
+        [x, y, Q_base, potency_weight, start_day, end_day, peak_day, sigma_t, v_s]
+    (an N×8 matrix without v_s is treated as non-settling)
     """
     total_concentration = np.zeros_like(x_grid, dtype=float)
 
@@ -302,6 +343,7 @@ def superpose_sources(
         end_day = int(flora_matrix[i, 5])
         peak_day = flora_matrix[i, 6]
         sigma_t = flora_matrix[i, 7]
+        v_s = _row_settling(flora_matrix, i)
 
         # Temporal gate function
         if current_day < start_day or current_day > end_day:
@@ -332,23 +374,42 @@ def superpose_sources(
                     x_grid, y_grid, sx, sy,
                     effective_emission, wind_speed, wind_dir_deg,
                     nearby, source_height, receptor_height, stability_class,
+                    settling_velocity=v_s,
                 )
             else:
                 c_i = gaussian_plume(
                     x_grid, y_grid, sx, sy,
                     effective_emission, wind_speed, wind_dir_deg,
-                    source_height, receptor_height, stability_class,
+                    source_height, receptor_height, stability_class, v_s,
                 )
         else:
             c_i = gaussian_plume(
                 x_grid, y_grid, sx, sy,
                 effective_emission, wind_speed, wind_dir_deg,
-                source_height, receptor_height, stability_class,
+                source_height, receptor_height, stability_class, v_s,
             )
 
         total_concentration += c_i
 
     return total_concentration
+
+
+def _nearest_flowing_point(sx, sy, u_field, v_field, gex, gey, solid, max_r=20.0, dr=2.0):
+    u, v = _sample_uv(sx, sy, u_field, v_field, gex, gey, solid)
+    if np.hypot(u, v) > 1e-6 or abs(sx) > gex or abs(sy) > gey:
+        return sx, sy
+    ang = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
+    for r in np.arange(dr, max_r + 0.5 * dr, dr):
+        for a in ang:
+            x, y = sx + r * np.cos(a), sy + r * np.sin(a)
+            u, v = _sample_uv(x, y, u_field, v_field, gex, gey, solid)
+            if np.hypot(u, v) > 1e-6:
+                return x, y
+    return sx, sy
+
+
+def _row_settling(flora_matrix, i):
+    return float(flora_matrix[i, 8]) if flora_matrix.shape[1] > 8 else 0.0
 
 
 def _wind_speed_dir_from_uv(u: float, v: float):
@@ -362,7 +423,7 @@ def _wind_speed_dir_from_uv(u: float, v: float):
     return speed, met_from
 
 
-def _sample_uv(x, y, u_field, v_field, grid_extent_x, grid_extent_y):
+def _sample_uv(x, y, u_field, v_field, grid_extent_x, grid_extent_y, solid=None):
     """Bilinear sample of (u, v) at a point in local meters."""
     ny, nx = u_field.shape
     fx = (x + grid_extent_x) / (2.0 * grid_extent_x) * (nx - 1)
@@ -373,6 +434,10 @@ def _sample_uv(x, y, u_field, v_field, grid_extent_x, grid_extent_y):
         return 0.0, 0.0
     i0 = int(np.floor(fy)); j0 = int(np.floor(fx))
     i1 = min(i0 + 1, ny - 1); j1 = min(j0 + 1, nx - 1)
+    iy = int(min(max(round(fy), 0), ny - 1))
+    ix = int(min(max(round(fx), 0), nx - 1))
+    if solid is not None and solid[iy, ix]:
+        return 0.0, 0.0
     ty = fy - i0; tx = fx - j0
     u = (u_field[i0, j0] * (1 - tx) * (1 - ty) + u_field[i0, j1] * tx * (1 - ty)
          + u_field[i1, j0] * (1 - tx) * ty + u_field[i1, j1] * tx * ty)
@@ -383,16 +448,18 @@ def _sample_uv(x, y, u_field, v_field, grid_extent_x, grid_extent_y):
 
 def trace_streamline(
     sx, sy, u_field, v_field, grid_extent_x, grid_extent_y,
-    ds=5.0, max_s=520.0, min_speed=0.5,
+    ds=5.0, max_s=520.0, min_speed=0.5, solid=None,
 ):
     """Integrate a wind-field streamline from (sx, sy).
 
     Returns arrays (x, y, s, U) along the centerline. Stops at the domain
-    edge, after max_s, or if the path re-enters a grid cell (closed eddy).
+    edge, a building cell, after max_s, or if the path re-enters a grid cell
+    (closed eddy). Does not coast through solids: a zero-speed building cell
+    ends the trace instead of reusing the last fluid velocity.
     """
     ny, nx = u_field.shape
     xs = [float(sx)]; ys = [float(sy)]; ss = [0.0]; Us = []
-    u0, v0 = _sample_uv(sx, sy, u_field, v_field, grid_extent_x, grid_extent_y)
+    u0, v0 = _sample_uv(sx, sy, u_field, v_field, grid_extent_x, grid_extent_y, solid)
     U0 = max(float(np.hypot(u0, v0)), min_speed)
     Us.append(U0)
 
@@ -401,13 +468,21 @@ def trace_streamline(
         gy = int(round((y + grid_extent_y) / (2.0 * grid_extent_y) * (ny - 1)))
         return (min(max(gy, 0), ny - 1), min(max(gx, 0), nx - 1))
 
+    if solid is not None and solid[to_cell(sx, sy)]:
+        return (np.asarray(xs), np.asarray(ys), np.asarray(ss), np.asarray(Us))
+
     first_s = {to_cell(sx, sy): 0.0}
     x, y = float(sx), float(sy)
     s = 0.0
     last_u, last_v = u0, v0
     while s < max_s:
-        u, v = _sample_uv(x, y, u_field, v_field, grid_extent_x, grid_extent_y)
+        u, v = _sample_uv(x, y, u_field, v_field, grid_extent_x, grid_extent_y, solid)
         spd = float(np.hypot(u, v))
+        cell = to_cell(x, y)
+        if solid is not None and solid[cell]:
+            break
+        if spd < 1e-6:
+            break
         if spd < min_speed:
             if float(np.hypot(last_u, last_v)) < 1e-9:
                 break
@@ -420,6 +495,8 @@ def trace_streamline(
         if abs(x) > grid_extent_x or abs(y) > grid_extent_y:
             break
         cell = to_cell(x, y)
+        if solid is not None and solid[cell]:
+            break
         prev = first_s.get(cell)
         if prev is not None and (s - prev) > 2.5 * ds:
             break  # true closed eddy; ignore same-cell rounding on consecutive steps
@@ -433,75 +510,117 @@ def gaussian_segmented_plume(
     x_grid, y_grid, sx, sy, emission_rate,
     u_field, v_field, grid_extent_x, grid_extent_y,
     source_height=6.0, receptor_height=1.5, stability_class="D",
-    min_speed=0.5,
+    min_speed=0.5, solid=None, settling_velocity=0.0, ambient_uv=None,
+    max_s=520.0, return_tau=False, pad=90.0,
 ):
     """Gaussian segmented plume: centerline follows the (u,v) streamline.
+
+    With return_tau, also returns each receptor's travel time from the source
+    along the axis (inf where the plume does not reach), for release movies.
+
+    A source whose own cell has no wind (canopy over a rooftop) starts its axis
+    at the nearest flowing point within 20 m. A source with no wind data at all
+    (outside the wind grid) falls back to a straight plume in ambient_uv.
 
     The classical straight-axis Gaussian uses one (U, θ) from the source and
     cannot bend around buildings or into a wake. Here the plume axis is the
     NS (or potential-flow) streamline. At each receptor the nearest centerline
     point supplies the along-path distance s (used as x' for Pasquill-Gifford
     σ) and the local speed U; the perpendicular distance to the path is y'.
+    Settling uses the travel time tau(s) = ∫ ds/U along the curved axis, so
+    grains sink farther and deposit more where the axis crosses slow air.
     """
+    tx, ty = _nearest_flowing_point(
+        sx, sy, u_field, v_field, grid_extent_x, grid_extent_y, solid)
     px, py, ps, pU = trace_streamline(
-        sx, sy, u_field, v_field, grid_extent_x, grid_extent_y,
-        min_speed=min_speed,
+        tx, ty, u_field, v_field, grid_extent_x, grid_extent_y,
+        max_s=max_s, min_speed=min_speed, solid=solid,
     )
     concentration = np.zeros_like(x_grid, dtype=float)
+    tau_grid = np.full(x_grid.size, np.inf)
+
+    def result(c):
+        return (c, tau_grid.reshape(x_grid.shape)) if return_tau else c
+
     if px.size < 2:
-        u, v = _sample_uv(sx, sy, u_field, v_field, grid_extent_x, grid_extent_y)
+        if return_tau:
+            raise ValueError("source has no traceable streamline")
+        u, v = _sample_uv(tx, ty, u_field, v_field, grid_extent_x, grid_extent_y)
+        if np.hypot(u, v) < 1e-6 and ambient_uv is not None:
+            u, v = ambient_uv
         speed, wind_dir = _wind_speed_dir_from_uv(u, v)
         if speed < min_speed:
             speed = min_speed
         return gaussian_plume(
             x_grid, y_grid, sx, sy, emission_rate, speed, wind_dir,
-            source_height, receptor_height, stability_class,
+            source_height, receptor_height, stability_class, settling_velocity,
         )
 
-    # Nearest point on the polyline. Only receptors near the path can have
-    # non-negligible concentration (Pasquill-Gifford σ_y at 500 m, class D,
-    # is ~20 m; a 90 m band is conservative).
+    # Nearest point on the polyline. Only receptors within pad of the path's
+    # bounding box are evaluated; the 90 m default covers ~2 sigma_y (class D)
+    # at the app's max_s = 520 m. Longer axes need a wider band.
     gx = x_grid.ravel(); gy = y_grid.ravel()
-    pad = 90.0
     near = (
         (gx >= px.min() - pad) & (gx <= px.max() + pad)
         & (gy >= py.min() - pad) & (gy <= py.max() + pad)
     )
     if not np.any(near):
-        return concentration
+        return result(concentration)
     idx = np.where(near)[0]
     gx = gx[idx]; gy = gy[idx]
-    # Nearest centerline vertex (ds ≈ 5 m, so this is within half a segment
-    # of the true foot of the perpendicular — small vs. σ_y).
+    pU_c = np.maximum(pU, min_speed)
+    tau = np.concatenate(([0.0], np.cumsum(np.diff(ps) * 0.5 * (1.0 / pU_c[1:] + 1.0 / pU_c[:-1]))))
+    H_axis, dep_axis = settling_profile(ps, tau, source_height, settling_velocity, stability_class)
+
+    # Foot of the perpendicular on the two segments adjacent to the nearest
+    # vertex. Snapping to the vertex itself would put up to ds/2 of along-axis
+    # offset into y', which is comparable to σ_y near the source.
     _, j = cKDTree(np.column_stack([px, py])).query(np.column_stack([gx, gy]))
-    s_hit = ps[j]
-    n_hit = np.hypot(gx - px[j], gy - py[j])
-    U_hit = np.maximum(pU[j], min_speed)
+    best_n = np.full(gx.shape, np.inf)
+    seg = np.zeros(gx.shape, dtype=int)
+    frac = np.zeros(gx.shape)
+    for k0 in (j - 1, j):
+        k0 = np.clip(k0, 0, px.size - 2)
+        ex = px[k0 + 1] - px[k0]; ey = py[k0 + 1] - py[k0]
+        L2 = np.maximum(ex * ex + ey * ey, 1e-12)
+        t = np.clip(((gx - px[k0]) * ex + (gy - py[k0]) * ey) / L2, 0.0, 1.0)
+        n = np.hypot(gx - (px[k0] + t * ex), gy - (py[k0] + t * ey))
+        better = n < best_n
+        best_n[better] = n[better]; seg[better] = k0[better]; frac[better] = t[better]
+
+    def along(a):
+        return a[seg] + frac * (a[seg + 1] - a[seg])
+
+    s_hit = along(ps)
+    n_hit = best_n
+    U_hit = along(pU_c)
 
     # Only downwind of the source, and ignore the first metre (singular).
     valid = s_hit > 1.0
     if not np.any(valid):
-        return concentration
+        return result(concentration)
+    tau_grid[idx[valid]] = along(tau)[valid]
 
     sigma_y, sigma_z = dispersion_sigmas(s_hit[valid], stability_class)
     z = receptor_height
-    H = source_height
+    H = along(H_axis)[valid]
     lateral = np.exp(-0.5 * (n_hit[valid] ** 2) / (sigma_y ** 2))
     vertical = np.exp(-0.5 * ((z - H) ** 2) / (sigma_z ** 2)) + np.exp(
         -0.5 * ((z + H) ** 2) / (sigma_z ** 2)
     )
     denom = 2.0 * np.pi * U_hit[valid] * sigma_y * sigma_z
-    vals = (emission_rate / denom) * lateral * vertical
+    vals = (emission_rate * along(dep_axis)[valid] / denom) * lateral * vertical
 
     out = concentration.ravel()
     out[idx[valid]] = vals
-    return out.reshape(x_grid.shape)
+    return result(out.reshape(x_grid.shape))
 
 
 def superpose_sources_varwind(
     x_grid, y_grid, flora_matrix, u_field, v_field,
     grid_extent_x, grid_extent_y, current_day,
     stability_class="D", receptor_height=1.5, min_speed=0.5,
+    solid=None, ambient_uv=None,
 ):
     """Superpose segmented Gaussian plumes on a spatially-varying wind field.
 
@@ -520,6 +639,7 @@ def superpose_sources_varwind(
         end_day = int(flora_matrix[i, 5])
         peak_day = flora_matrix[i, 6]
         sigma_t = flora_matrix[i, 7]
+        v_s = _row_settling(flora_matrix, i)
 
         if current_day < start_day or current_day > end_day:
             continue
@@ -532,6 +652,7 @@ def superpose_sources_varwind(
             x_grid, y_grid, sx, sy, effective_emission,
             u_field, v_field, grid_extent_x, grid_extent_y,
             6.0, receptor_height, stability_class, min_speed,
+            solid=solid, settling_velocity=v_s, ambient_uv=ambient_uv,
         )
 
     return total

@@ -5,6 +5,7 @@
 \usepackage{amsmath,amssymb,amsfonts}
 \usepackage{graphicx}
 \usepackage{booktabs}
+\usepackage{xurl}
 \usepackage{hyperref}
 \usepackage[margin=1in]{geometry}
 \usepackage{authblk}
@@ -16,7 +17,7 @@
 
 \bibliographystyle{unsrtnat}
 
-\title{Real-Time Campus Aeroallergen Dispersion Modeling Using Gaussian Plume Theory and Satellite-Based Vegetation Detection}
+\title{Mapping Campus Aeroallergen Dispersion with a Building-Resolved 2D Navier--Stokes Model}
 
 \author[1]{Jasmine J. Zhang}
 \affil[1]{Henry M. Gunn High School, Palo Alto, CA 94306, USA}
@@ -28,10 +29,10 @@
 \maketitle
 
 \begin{abstract}
-We present Campus AeroAllergen Mapping (CAM), a web-based system for modeling hyperlocal pollen dispersion across a school campus at meter-scale resolution. The framework couples a two-dimensional potential-flow wind field, which deflects and channels the wind around building footprints, with a steady-state Gaussian plume model that disperses pollen along the local flow, evaluating concentration at student breathing height ($z = 1.5$~m). Individual tree canopies are identified from high-resolution satellite imagery using color-based segmentation with watershed splitting, and building rooftops are detected with the Segment Anything Model (SAM); both are refined through human-in-the-loop correction. Temporal emission variability is captured by species-specific Gaussian phenological gate functions, and building footprints define indoor exclusion zones where concentration is zeroed. The system is applied to two campuses---Henry M. Gunn High School (Palo Alto, CA) and the Stanford University core---modeling thousands of individual trees and buildings, and produces concentration fields at meter scale in a few seconds. A fixed annual color scale enables intuitive seasonal comparison, showing summer concentrations at roughly 6\% of the spring peak. The system integrates exposure along student walking paths to report lower-exposure routes; these predictions have not yet been validated against measured pollen counts.
+We present Campus AeroAllergen Mapping (CAM), a web-based system for modeling hyperlocal pollen dispersion across a school campus at meter-scale resolution. The framework couples a two-dimensional incompressible Navier--Stokes wind field computed with OpenFOAM's \texttt{pimpleFoam}, which diverts and channels the ambient wind around building footprints and forms the sheltered recirculation eddies in their lee, with a steady-state Gaussian plume whose axis follows the local streamline, evaluating concentration at student breathing height ($z = 1.5$~m). Species-specific Stokes settling velocities sink each plume toward the ground and deplete it by ground deposition, both evaluated on the travel time along the curved plume axis. Individual tree canopies are identified from high-resolution satellite imagery using color-based segmentation with watershed splitting, and building rooftops are detected with the Segment Anything Model (SAM); both are refined through human-in-the-loop correction. Temporal emission variability is captured by species-specific Gaussian phenological gate functions, and building footprints define indoor exclusion zones where concentration is zeroed. The system is applied to two campuses---Henry M. Gunn High School (Palo Alto, CA) and the Stanford University core---modeling thousands of individual trees and buildings, and produces concentration fields at meter scale from precomputed wind fields. A fixed annual color scale enables intuitive seasonal comparison, showing late-June peak concentrations at roughly 2\% of the spring peak. The system integrates exposure along student walking paths to report lower-exposure routes; these predictions have not yet been validated against measured pollen counts.
 \end{abstract}
 
-\noindent\textbf{Keywords:} potential-flow wind field, Gaussian plume model, pollen dispersion, aeroallergen mapping, satellite vegetation detection, deep-learning segmentation, phenological modeling
+\noindent\textbf{Keywords:} Navier--Stokes wind field, Gaussian plume model, pollen dispersion, aeroallergen mapping, satellite vegetation detection, deep-learning segmentation, phenological modeling
 
 \vspace{0.5cm}
 
@@ -41,8 +42,8 @@ Allergic rhinitis affects 10--30\% of the global population, with airborne polle
 
 Existing pollen monitoring relies on regional stations reporting area-averaged counts at temporal resolutions of hours to days \citep{sofiev2013}. These measurements cannot resolve the hyperlocal concentration gradients determining individual exposure during a 5-minute walking transit. We address this gap by developing a physics-based framework that:
 \begin{enumerate}
-    \item Computes a 2D potential-flow wind field that deflects and channels the wind around campus buildings;
-    \item Solves the atmospheric advection-diffusion equation analytically (Gaussian plume) at meter-scale resolution, driven by the local wind at each source;
+    \item Computes a 2D incompressible Navier--Stokes wind field that diverts and channels the wind around campus buildings and forms recirculating eddies in their lee;
+    \item Solves the atmospheric advection-diffusion equation analytically (Gaussian plume) at meter-scale resolution, with each plume axis following the local wind streamline;
     \item Identifies pollen sources (tree canopies) and building rooftops from satellite imagery, the latter with a deep-learning segmentation model;
     \item Modulates emissions temporally using species-specific phenological functions;
     \item Masks indoor building volumes from the exposure field.
@@ -50,58 +51,108 @@ Existing pollen monitoring relies on regional stations reporting area-averaged c
 
 Among these, the building-resolving wind field is the central methodological contribution of this work. A conventional plume model assumes a single, spatially uniform wind over the whole domain; on an open field this is adequate, but a school campus is a \emph{micro-environment} in which clusters of buildings continuously divert, channel, and locally accelerate the wind that carries pollen between them. Resolving that building-scale flow is what turns a generic plume model into a micro-environment model, and it is the piece we treat first (Section~\ref{sec:windfield}) and quantify with direct simulation (Section~\ref{sec:windresults}). The system is deployed on two campuses of contrasting scale and layout: Henry M. Gunn High School (Palo Alto, CA), a 25-hectare campus, and the core of Stanford University; together they contain thousands of individually mapped trees and buildings.
 
-\section{Modeling the Campus Micro-Environment: A 2D Potential-Flow Wind Field}
+\section{Building-Resolved Wind Field}
 \label{sec:windfield}
 
 \subsection{Why a Uniform Wind Is Not Enough}
 
 The defining feature of a campus is that it is densely built. Between a lecture hall and a gymnasium the wind does not blow in a straight line: it stagnates against windward walls, accelerates around corners, and is squeezed---channeled---into the gaps and corridors that students actually walk through. Because pollen is carried by the wind, these building-scale flow distortions directly reshape where pollen goes. A pollen model that assumes one uniform wind vector for the entire campus cannot, even in principle, represent a plume bending around a building to reach a courtyard on the far side, or pooling in a sheltered, low-wind alley. Capturing this is the motivation for computing an explicit, spatially varying wind field before any pollen is released, and using the \emph{local} wind at each tree to drive that tree's plume.
 
-\subsection{Governing Equations}
+\subsection{Three-Dimensional Potential Flow}
 
-We model the horizontal, near-surface wind as an incompressible, irrotational (\emph{potential}) flow. Incompressibility means the flow neither piles up nor thins out ($\nabla\!\cdot\!\mathbf{u}=0$); irrotationality means it carries no ambient spin, so the velocity is the gradient of a single scalar velocity potential $\phi$:
+The least expensive building-resolving description of a steady wind is potential flow: an incompressible, inviscid, and irrotational velocity written as the gradient of a scalar potential, $\mathbf{u}=\nabla\Phi$. Mass conservation then becomes Laplace's equation. In three dimensions,
 \begin{equation}
-\mathbf{u} = (u,v) = \nabla \phi = \left(\frac{\partial \phi}{\partial x},\; \frac{\partial \phi}{\partial y}\right).
-\label{eq:potential_def}
+\nabla^2\Phi
+=\frac{\partial^2\Phi}{\partial x^2}
++\frac{\partial^2\Phi}{\partial y^2}
++\frac{\partial^2\Phi}{\partial z^2}=0,
+\label{eq:laplace3d}
 \end{equation}
-Combining these two statements yields \textbf{Laplace's equation} for the potential:
+with a uniform free stream imposed far from the campus and a no-penetration condition $\mathbf{n}\cdot\nabla\Phi=0$ on the ground and on every building surface. Because a real building has a finite height, this three-dimensional problem allows air to pass over the roof as well as around the walls. Solving it at a few metres of resolution over a whole campus is a large elliptic problem, and it also requires a height for every building. Satellite imagery supplies footprints, not reliable heights.
+
+\subsection{Reduction to Two-Dimensional Potential Flow}
+
+We therefore treat each detected footprint as a building of unlimited height. Air cannot flow over the roof, the potential becomes independent of $z$, and \eqref{eq:laplace3d} reduces to
 \begin{equation}
-\nabla^2 \phi = \frac{\partial^2 \phi}{\partial x^2} + \frac{\partial^2 \phi}{\partial y^2} = 0.
-\label{eq:laplace}
+\frac{\partial^2\phi}{\partial x^2}+\frac{\partial^2\phi}{\partial y^2}=0,
+\qquad
+u=\frac{\partial\phi}{\partial x},\quad
+v=\frac{\partial\phi}{\partial y}.
+\label{eq:laplace2d}
 \end{equation}
-The physics enters entirely through the boundary conditions:
-\begin{itemize}
-    \item \textbf{Free stream (domain edge, Dirichlet).} Far from the buildings the wind equals the ambient value reported for the campus. We impose $\phi = u_\infty x + v_\infty y$ on the outer boundary, where $(u_\infty, v_\infty)$ are the components of the ambient wind (converted from meteorological speed and direction).
-    \item \textbf{No penetration on walls (Neumann).} Wind cannot flow through a building. On every building face the velocity component normal to the wall is zero, $\partial \phi/\partial n = 0$. This single condition is what forces the flow to go \emph{around} each footprint rather than through it, and hence produces all of the diversion, stagnation, and channeling behavior.
-\end{itemize}
+The ambient wind $(u_\infty,v_\infty)$ is imposed on the outer boundary, and each vertical wall keeps the no-penetration condition. The unlimited-height assumption is a geometric simplification, not a claim that campus buildings are infinitely tall. It removes vertical overflow and the unknown building height, and it replaces a three-dimensional grid with one horizontal grid. That is the step that makes it practical to precompute campus-wide wind fields for many wind directions and speeds.
 
-\subsection{Numerical Solution}
+The two-dimensional potential is computed on the same regular grid later used for concentration. Building footprints are rasterized into solid cells. The potential is initialized to the uniform-flow field $\phi_0=u_\infty x+v_\infty y$, and that same field is held as a Dirichlet condition on the domain boundary. Interior fluid cells are relaxed to \eqref{eq:laplace2d} by red--black Gauss--Seidel successive over-relaxation. A solid neighbour is replaced by the cell itself, which enforces a zero normal derivative and hence no flow through the wall. The velocity is the discrete gradient of $\phi$ and is set to zero inside buildings; the field is then rescaled so that the mean speed on fluid cells equals the free-stream speed. This flow diverts around footprints and accelerates through gaps. Because it is inviscid and irrotational, it cannot separate: streamlines rejoin downwind, and there is no sheltered lee eddy.
 
-Equation~\eqref{eq:laplace} is solved on the same $120 \times 120$ regular grid used later for the concentration field, covering the full campus ($640\,\text{m} \times 560\,\text{m}$, cell size $\approx 5$~m). Building footprints---detected from satellite imagery and refined by a reviewer (Section~\ref{sec:buildings})---are rasterized onto this grid to mark ``solid'' cells; every other cell is ``fluid.''
+\subsection{Two-Dimensional Incompressible Navier--Stokes}
 
-We relax the discrete Laplacian to convergence with \textbf{red-black Gauss-Seidel successive over-relaxation (SOR)}. Each fluid cell is updated toward the average of its four neighbors; where a neighbor is a solid (building) cell, that neighbor is replaced by the cell's own value, which enforces the zero-normal-gradient (no-penetration) wall condition exactly. The grid cells are two-colored like a checkerboard and the two colors are updated in sequence, which makes each sweep a true Gauss-Seidel step for which over-relaxation is numerically stable; the over-relaxation factor is set to its theoretical optimum $\omega = 2/\!\left(1 + \sin(\pi/N)\right)$ for an $N$-cell grid, giving rapid convergence (a full campus solve completes in about one second). Once $\phi$ has converged, the velocity field follows from Eq.~\eqref{eq:potential_def} by finite differences, and cells inside buildings are set to zero velocity.
+We resolve the horizontal wind on that same grid \emph{before} releasing any pollen, then drive each tree's plume with the local wind at its location. The sheltered eddy in a building's lee is where pollen can accumulate, and potential flow cannot form it. We therefore advance the two-dimensional potential-flow field with the \textbf{incompressible Navier--Stokes equations},
+\begin{equation}
+\frac{\partial \mathbf{u}}{\partial t} + (\mathbf{u}\cdot\nabla)\mathbf{u} = -\nabla p + \nu\,\nabla^2\mathbf{u}, \qquad \nabla\cdot\mathbf{u}=0,
+\label{eq:ns}
+\end{equation}
+where $\mathbf{u}=(u,v)$ is the horizontal velocity, $p$ the kinematic pressure, and $\nu$ the kinematic viscosity of air. The ambient wind $(u_\infty,v_\infty)$, converted from meteorological speed and direction, is imposed as a freestream condition around the outer boundary so the wind can expand around a building cluster. Crucially, building faces are treated as \textbf{no-slip} walls ($\mathbf{u}=\mathbf{0}$): a no-slip wall generates \emph{vorticity}, so the flow can both stagnate on a windward face and separate into a recirculating eddy on the leeward side---the low-speed, pollen-trapping zone that a spatially uniform wind cannot represent. The viscosity used in the deployed solve is that of air; the turbulence closure and the reason a fully turbulent atmospheric Reynolds number is not resolved directly are given below.
+
+\subsection{Numerical Solution with OpenFOAM}
+
+The wind fields in this paper are computed with OpenFOAM rather than a hand-written solver. Building footprints are cut out of a one-cell-thick horizontal mesh, and the two-dimensional incompressible equations are integrated with OpenFOAM's transient solver \texttt{pimpleFoam} (OpenFOAM v2606). Turbulence is closed with the $k$--$\omega$ SST unsteady Reynolds-averaged model at the viscosity of air, $\nu=1.5\times10^{-5}$~m$^2$/s, rather than by lowering the Reynolds number until a laminar wake fits the mesh. Building walls are no-slip, with wall functions for $k$, $\omega$, and the turbulent viscosity. The outer boundary uses a freestream velocity and freestream pressure, so an oblique wind is imposed without pinning the lateral edges to a uniform speed. The front and back faces of the slab are \texttt{empty}: the velocity has no vertical component, which is the unlimited-height reduction of Section~\ref{sec:windfield}.
+
+Each solve is started from the two-dimensional potential-flow field. The \texttt{potentialFoam} solver computes that field, it is mapped onto the Navier--Stokes mesh, and \texttt{pimpleFoam} then marches the transient equations with a backward time scheme, linear-upwind convection, and the PIMPLE pressure--velocity coupling (one outer iteration and two pressure corrections per step). The time step is adjusted to keep the Courant number below 1.5. After the wakes have developed, the solver stores the velocity on a horizontal sampling plane, and the plume model reads that stored velocity, so each tree's plume is driven by the local OpenFOAM wind rather than by one campus-wide vector. The deployed web application stores eight such campus-wide fields for Gunn, one for each of the eight compass directions (N, NE, E, SE, S, SW, W, NW) at 3.5~m/s on a 1~m mesh. It uses the stored direction nearest the requested one, which is never more than 22.5$^\circ$ away, and rescales it linearly with wind speed. These app fields are averaged over a shorter window (60--300~s) than the cases below and are less converged: between 240 and 300~s their mean velocity still changes by 0.2--0.6~m/s RMS. A simpler in-house solver, a first-order projection method whose strong numerical diffusion gives far weaker, more laminar wakes, is kept only as a fallback if a stored field is missing.
+
+The wind maps and Table~\ref{tab:windflow_3bldg} in this section are time-averaged \texttt{pimpleFoam} fields. Each three-building case first runs for 300~s at 4~m/s (about one flow-through of the domain) so the wakes develop, and the velocity is then averaged over a further 4800~s; both times are scaled by $4/U_\infty$ at other speeds. The campus cases use a 200~s spin-up and a 3200~s average (2400~s for the westerly campus case, which was stopped early). In two dimensions the wakes swing slowly from side to side, so long averages are needed. As a convergence check we compare the mean velocity in the plotted area at the midpoint and at the end of the averaging window. The root-mean-square change is 0.03--0.30~m/s in the three-building cases (under 8\% of the ambient speed), 0.07--0.10~m/s on campus, and 0.22~m/s for the scene of Figure~\ref{fig:segmented}. The exception is the westerly 8~m/s three-building case, which still changed by 0.8~m/s (10\% of the ambient speed); its wake positions are less certain than the others. The qualitative patterns used by the pollen model---which gap channels the flow for a given direction, and where the sheltered wakes lie---are the most robust part of these results.
+
+\medskip
+\noindent\textbf{What the two-dimensional closure still omits.} $k$--$\omega$ SST represents the effect of unresolved turbulence on the mean wind, but the mesh is still two-dimensional. It cannot form rooftop overflow, vertical downwash, or three-dimensional vortex stretching, and two footprints of equal plan and different height produce the same field. The eddy topology---stagnation, channeling, and a leeward recirculation---is the feature used by the pollen model; the eddy intensity remains that of a two-dimensional URANS analogue, not a building-resolving large-eddy simulation.
 
 \subsection{Simulated Wind Flow Around Buildings}
 \label{sec:windresults}
 
-Figure~\ref{fig:windflow_ideal} contrasts the conventional uniform-wind assumption with the computed potential-flow field for an idealized cluster of buildings under a 4~m/s westerly wind. The uniform assumption (panel a) is the same vector everywhere. The potential-flow field (panel b) instead shows the wind stagnating (low speed, blue) against the windward faces, accelerating around the corners (high speed, red), and channeling through the gap between the two building rows---a direct, physically grounded picture of how the built environment reorganizes the wind. Figure~\ref{fig:windflow_campus} shows the same computation on the real Henry M. Gunn High School footprints for two ambient wind directions (southwesterly and westerly). The streamlines bend around building clusters and speed up in the narrow passages between them, and the pattern shifts with wind direction, illustrating that the wind field must be recomputed whenever the ambient conditions change.
+To isolate how the wind reorganizes around buildings, we ran a controlled three-building experiment: two north-side classroom blocks (B1, B2) separated by a 60~m north--south gap, and a south-side gymnasium (B3) separated from the classroom row by an east--west gap. To keep the free stream from being artificially confined by the lateral boundaries, the field is solved on a domain twice the plotted extent (a $350\times 300$ mesh of 3.2~m cells) and then cropped to the region shown, and all reported statistics are taken over that near-field window. Under a 4~m/s westerly wind the flow separates into large leeward wakes: about 43\% of the near-field fluid area carries reversed flow (velocity opposing the free stream). Because the buildings have unlimited height, air cannot pass over them and the two-dimensional wakes are long. These lee eddies are the low-speed zones where pollen accumulates.
+
+We then swept the same three-building layout through six meteorological directions (N, NE, E, S, SW, W) at 4~m/s, and repeated the westerly and northerly cases at 2 and 8~m/s (10 cases). Figure~\ref{fig:windflow_3bldg_dir} shows the 4~m/s fields. Channeling is strongly direction-dependent. A northerly wind drives the fastest flow through the north--south B1--B2 gap (about 4.6~m/s), whereas a cross-wind easterly, southwesterly, or westerly leaves it nearly stagnant (0.5--0.8~m/s). A southerly wind is also aligned with that gap but carries only about 2.3~m/s through it, because B3 sits directly upwind of the gap entrance and shelters it. The east--west B1/B2--B3 gap is fastest under southwesterly and easterly winds (about 5.7 and 3.7~m/s). Because the wake forms downwind, opposite directions are \emph{not} mirror images: a northerly wind (with B3 in the lee of B1/B2) and a southerly wind (with B3 upwind) give different mean speeds in the B1/B2--B3 gap (2.8 versus 1.5~m/s) and different amounts of recirculation (53\% versus 41\% reversed flow). Table~\ref{tab:windflow_3bldg} lists the two gap-mean speeds and the leeward reversed-flow fraction for each direction; that wake fraction ranges from about 23\% to 53\% of the near field.
+
+Figure~\ref{fig:windflow_3bldg_spd} compares westerly and northerly winds at 2, 4, and 8~m/s. The two rows have different streamline patterns because each direction aligns with a different building gap. The northerly row behaves as expected for flow at these Reynolds numbers (about $10^7$): the pattern is nearly unchanged with speed, and the gap speeds are close to proportional to the ambient speed (B1--B2 gap about 2.3, 4.6, and 10.1~m/s at 2, 4, and 8~m/s). The westerly row is not self-similar. At 2~m/s most of the wind is diverted around the whole cluster and the B1/B2--B3 gap is nearly stagnant (0.6~m/s, 0.3 times the ambient speed). At 4~m/s the gap carries a jet (3.0~m/s, 0.75 times ambient) that curves south into the lee of B3. At 8~m/s the jet runs straight east (5.0~m/s, 0.63 times ambient), and the north--south gap opens as well (3.5~m/s). The 2 and 4~m/s averages are converged, so their difference is a real property of this two-dimensional model rather than averaging noise: the westerly wind meets the broad side of the cluster, and which way the flow splits around it depends on speed. The 8~m/s westerly average is the least converged case (see above). Real buildings of finite height would also let air pass over the roofs, which could weaken this sensitivity. A single shared color scale permits direct comparison across all six cases.
 
 \begin{figure}[H]
 \centering
-\includegraphics[width=\textwidth]{fig_windflow_idealized.png}
-\caption{Wind in a school micro-environment under a 4~m/s westerly ambient wind. (a) The conventional uniform-wind assumption: an identical vector everywhere. (b) The computed 2D potential-flow field (background: wind speed; black curves: streamlines). The wind stagnates against windward faces (blue), accelerates around corners (red), and is channeled through the gaps between buildings---structure that a uniform wind cannot represent. The color scale is clipped at twice the free-stream speed; potential flow is singular at sharp convex corners, so the very highest corner speeds are grid-limited.}
-\label{fig:windflow_ideal}
+\includegraphics[width=\textwidth]{fig_windflow_3bldg_directions.png}
+\caption{Time-averaged 2D \texttt{pimpleFoam} ($k$--$\omega$ SST) flow around three buildings under a 4~m/s ambient wind from six directions. In each title margin, the compass badge labels the meteorological wind origin (``FROM'') and its white arrow points downwind. Color indicates speed and black curves are streamlines; together they show channeling through wind-aligned gaps, shelter in cross-wind gaps, and leeward recirculation. The color scale is clipped at $2U_\infty$; regional mean speeds and wake fractions are reported in Table~\ref{tab:windflow_3bldg}.}
+\label{fig:windflow_3bldg_dir}
 \end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_windflow_3bldg_speeds.png}
+\caption{The same three-building geometry under westerly (top row) and northerly (bottom row) time-averaged \texttt{pimpleFoam} flow at 2, 4, and 8~m/s, each a separate solve. Each title-margin compass badge identifies the meteorological wind origin and points downwind. Direction changes the channel and wake locations. Within the northerly row the pattern is nearly unchanged with speed. In the westerly row the flow splits differently around the cluster at each speed: the B1/B2--B3 gap is nearly stagnant at 2~m/s, carries a jet that curves into the lee of B3 at 4~m/s, and a straight eastward jet at 8~m/s (the least converged average). All six panels use one shared 0--16~m/s color scale for direct comparison.}
+\label{fig:windflow_3bldg_spd}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{Time-averaged \texttt{pimpleFoam} flow around three buildings at a 4~m/s ambient wind: mean speed in the north--south B1--B2 gap, mean speed in the east--west B1/B2--B3 gap, and the leeward reversed-flow fraction of the near-field fluid area. Averages span 4800~s; between the midpoint and end of that window the mean velocity changed by at most 0.3~m/s (root mean square). Opposite directions differ because the wake forms downwind.}
+\label{tab:windflow_3bldg}
+\begin{tabular}{lccc}
+\toprule
+Wind from & B1--B2 (m/s) & B1/B2--B3 (m/s) & Wake area (\%) \\
+\midrule
+N ($0^\circ$) & 4.6 & 2.8 & 53 \\
+NE ($45^\circ$) & 3.3 & 1.9 & 29 \\
+E ($90^\circ$) & 0.5 & 3.7 & 41 \\
+S ($180^\circ$) & 2.3 & 1.5 & 41 \\
+SW ($225^\circ$) & 0.5 & 5.7 & 23 \\
+W ($270^\circ$) & 0.8 & 3.0 & 43 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Finally, we apply the same time-averaged \texttt{pimpleFoam} model to the named academic core of Henry M. Gunn High School (Figure~\ref{fig:windflow_campus}; a subset of the mapped footprints, with buildings labeled by name) for two ambient wind directions (southwesterly and westerly), on a 1.5~m mesh. In two dimensions the closely spaced buildings act together as one large obstacle: most of the ambient wind is diverted around the cluster, the interior passages carry weak flow (mostly below about 2~m/s), and only passages at the cluster edge that line up with the wind carry faster flow. The pattern shifts strongly with wind direction (reversed, sheltered flow covers about 29\% of the displayed area for the southwesterly case versus about 48\% for the westerly case), illustrating that the wind field must be recomputed whenever the ambient conditions change.
 
 \begin{figure}[H]
 \centering
 \includegraphics[width=\textwidth]{fig_windflow_campus.png}
-\caption{Simulated potential-flow wind field over the real building footprints of Henry M. Gunn High School (4~m/s ambient), for a southwesterly wind (left) and a westerly wind (right). Streamlines (black) divert around building clusters while the flow accelerates (red) in the narrow passages between them and slows (blue) in sheltered zones; the local wind at each tree drives that tree's pollen plume (Section~\ref{sec:coupling}).}
+\caption{Time-averaged 2D \texttt{pimpleFoam} ($k$--$\omega$ SST) wind over the named academic core of Henry M. Gunn High School under 4~m/s southwesterly (left) and westerly (right) ambient winds. Each title-margin compass badge labels the meteorological wind origin and points downwind. Black streamlines and the speed field show the wind diverted around the building cluster, weak flow in its interior passages, and sheltered recirculation in building wakes; reversed flow occupies about 29\% and 48\% of the displayed area, respectively. The local velocity field drives the pollen model in Section~\ref{sec:coupling}.}
 \label{fig:windflow_campus}
 \end{figure}
-
-\medskip
-\noindent\textbf{Honest limitation.} Potential flow is inviscid: it has no boundary-layer separation, and therefore no turbulent wake or recirculation zone behind a building. It captures how wind is \emph{diverted}, channeled, and accelerated by obstacles, but not the low-velocity, pollen-trapping lee zone immediately downwind of a building, which would require a viscous (e.g.\ RANS/CFD) treatment beyond the scope of a real-time interactive system. It is used here as a computationally cheap, physically motivated approximation to the building-scale wind variation---which is precisely the effect a uniform wind omits entirely.
 
 \section{Atmospheric Dispersion Model}
 
@@ -121,7 +172,16 @@ The combination produces a characteristic pattern: highest concentration immedia
 
 These processes are described mathematically by the \emph{advection-diffusion equation}:
 \begin{equation}
-\underbrace{\frac{\partial C}{\partial t}}_{\text{concentration change}} + \underbrace{u\frac{\partial C}{\partial x} + v\frac{\partial C}{\partial y}}_{\text{wind carries pollen (advection)}} = \underbrace{K_x\frac{\partial^2 C}{\partial x^2} + K_y\frac{\partial^2 C}{\partial y^2} + K_z\frac{\partial^2 C}{\partial z^2}}_{\text{turbulence spreads pollen (diffusion)}} - \underbrace{\lambda C}_{\text{settling/removal}} + \underbrace{Q\delta(\mathbf{x}-\mathbf{x}_s)}_{\text{tree emitting pollen}}
+\begin{aligned}
+\underbrace{\frac{\partial C}{\partial t}}_{\text{concentration change}}
+&+\underbrace{u\frac{\partial C}{\partial x}
++v\frac{\partial C}{\partial y}}_{\text{wind carries pollen (advection)}} \\
+&=\underbrace{K_x\frac{\partial^2 C}{\partial x^2}
++K_y\frac{\partial^2 C}{\partial y^2}}_{\text{horizontal turbulent diffusion}}
++\underbrace{K_z\frac{\partial^2 C}{\partial z^2}}_{\text{vertical turbulent diffusion}} \\
+&\quad-\underbrace{\lambda C}_{\text{settling/removal}}
++\underbrace{Q\delta(\mathbf{x}-\mathbf{x}_s)}_{\text{tree emitting pollen}} .
+\end{aligned}
 \label{eq:advdiff}
 \end{equation}
 
@@ -134,7 +194,7 @@ Each term has a clear physical meaning:
     
     \item $K_x, K_y, K_z$ --- \textbf{Turbulent eddy diffusivity} (m$^2$/s). These quantify how vigorously the atmosphere mixes. On a calm, stable morning ($K \approx 1$~m$^2$/s), pollen stays concentrated near the source. On a windy, sunny afternoon ($K \approx 50$~m$^2$/s), turbulent eddies rapidly dilute the pollen cloud. $K_z$ (vertical) is typically smaller than $K_x, K_y$ (horizontal) because vertical mixing is suppressed by gravity.
     
-    \item $\lambda$ --- \textbf{Deposition/removal rate} (s$^{-1}$). Pollen is continuously removed from the air by gravitational settling onto the ground, impaction on surfaces, and washout by rain. Heavier pollen (Pine, 60~$\mu$m diameter) has $\lambda$ about $5\times$ larger than light pollen (Oak, 20~$\mu$m), meaning Pine falls out of the air much faster.
+    \item $\lambda$ --- \textbf{Deposition/removal rate} (s$^{-1}$). Pollen is continuously removed from the air by gravitational settling onto the ground, impaction on surfaces, and washout by rain. Heavier pollen (Pine, 58~$\mu$m diameter) settles about $3.6\times$ faster than light pollen (Valley Oak, 22~$\mu$m), so Pine falls out of the air much sooner. In the plume solution used here, settling enters as a sinking plume axis and as ground deposition (Section~\ref{sec:settling}); impaction and washout are neglected.
     
     \item $Q$ --- \textbf{Source emission rate} (grains/s). How many pollen grains the tree releases per second. A mature Oak at peak bloom emits $\sim$500~grains/s from its canopy.
     
@@ -163,7 +223,7 @@ Each factor has a physical interpretation:
 V(z) = \underbrace{\exp\!\left(\!-\frac{(z-H)^2}{2\sigma_z^2}\right)}_{\text{direct path from source}} + \underbrace{\exp\!\left(\!-\frac{(z+H)^2}{2\sigma_z^2}\right)}_{\text{ground-reflected path}}
 \end{equation}
 
-The first term is pollen arriving directly from the tree canopy at height $H$. The second term accounts for pollen that has hit the ground and ``bounced'' back up (mathematically modeled as a mirror image source below ground). This ensures no pollen is lost through the ground surface.
+The first term is pollen arriving directly from the tree canopy at height $H$. The second term accounts for pollen that has hit the ground and ``bounced'' back up (mathematically modeled as a mirror image source below ground). By itself this term means no pollen is lost through the ground surface, which is exact for a non-settling tracer; for real, settling grains the model adds ground deposition in Section~\ref{sec:settling}.
 
 \subsection{Key Parameters Explained}
 
@@ -205,7 +265,7 @@ We estimate stability from two observable quantities:
 \begin{figure}[H]
 \centering
 \includegraphics[width=\textwidth]{fig1_wind_stability.png}
-\caption{Gaussian plume concentration fields under varying conditions. Top row: effect of wind speed (stability class D). Stronger winds dilute and elongate the plume. Bottom row: effect of atmospheric stability (wind = 3.5 m/s). Unstable conditions (A) spread pollen rapidly; stable conditions (F) confine it in a narrow, concentrated plume.}
+\caption{Gaussian plume concentration fields at breathing height for one Valley Oak ($v_s = 1.5$~cm/s, Section~\ref{sec:settling}) in a uniform westerly wind, $Q = 1000$~grains/s, $H = 6$~m. Each panel has its own color scale. Top row: effect of wind speed (stability class D). Stronger winds dilute and elongate the plume. Bottom row: effect of atmospheric stability (wind = 3.5 m/s). Unstable conditions (A) spread pollen rapidly; stable conditions (F) confine it in a narrow, concentrated plume.}
 \label{fig:wind_stability}
 \end{figure}
 
@@ -243,96 +303,85 @@ where $\alpha = \frac{\pi}{180}(270^\circ - \theta)$ converts the meteorological
 
 
 \subsection{Species-Dependent Particle Dynamics}
+\label{sec:settling}
 
-Pollen grains vary significantly in aerodynamic properties across species, affecting their atmospheric transport behavior. Three key species-dependent parameters modify the dispersion model:
+Pollen grains vary significantly in size and density across species, and this changes how quickly they fall out of the air. The model represents this through one species-dependent quantity, the settling velocity $v_s$, which enters the plume in two ways: it tilts the plume axis toward the ground, and it removes grains that reach the ground.
 
 \subsubsection{Gravitational Settling Velocity}
 
-Pollen grains are not neutrally buoyant; they settle under gravity at a terminal velocity $v_s$ governed by Stokes' law for spherical particles in laminar flow:
+Pollen grains are denser than air, so they do not simply follow the wind. A grain released into the air accelerates downward until air drag balances its weight; from then on it falls at a constant \emph{terminal velocity}, which in aerosol science is called the \emph{settling velocity} $v_s$. For pollen this takes about a millisecond, so a grain falls at $v_s$ relative to the surrounding air for essentially its whole trajectory. Because the grains are small and slow, the flow around each grain is laminar (grain Reynolds number $v_s d_p/\nu \le 0.2$ for every species here), and the drag follows Stokes' law, giving
 \begin{equation}
 v_s = \frac{\rho_p \, d_p^2 \, g}{18 \, \mu}
 \label{eq:stokes}
 \end{equation}
 where $\rho_p$ is the pollen grain density (kg\,m$^{-3}$), $d_p$ is the aerodynamic diameter (m), $g = 9.81$~m\,s$^{-2}$ is gravitational acceleration, and $\mu = 1.81 \times 10^{-5}$~Pa$\cdot$s is the dynamic viscosity of air at 20\textdegree C.
 
-Table~\ref{tab:pollen_physics} lists the physical properties and resulting settling velocities for each campus species. Pine pollen, with its large diameter ($\sim$60~$\mu$m), settles at 3.1~cm/s---roughly $6\times$ faster than the small Oak grains ($\sim$22~$\mu$m, 0.5~cm/s). This means Pine pollen deposits closer to the source tree, while Oak pollen remains airborne longer and disperses further downwind.
+Table~\ref{tab:pollen_physics} lists representative grain diameters and densities for the campus species and the settling velocities that Eq.~\eqref{eq:stokes} gives for them; the model computes $v_s$ from these two inputs rather than storing it separately. Pine and cedar grains carry air-filled bladders, so their effective density is low, but Pine still settles fastest (5.6~cm/s), about $3.6\times$ faster than Valley Oak (22~$\mu$m, 1.5~cm/s), because $v_s$ grows with the square of the diameter. Pine pollen therefore deposits closer to the source tree, while Oak pollen remains airborne longer and travels farther downwind. The values are representative estimates; measured settling velocities of real, non-spherical grains can differ from the Stokes value by tens of percent.
 
 \begin{table}[h]
 \centering
-\caption{Pollen grain physical properties and settling velocities.}
+\caption{Pollen grain properties and Stokes settling velocities. The last column is the drop of the plume axis after 100~m of travel in a 2~m/s wind (50~s), $v_s \times 50$~s.}
 \label{tab:pollen_physics}
 \begin{tabular}{@{}lcccc@{}}
 \toprule
-Species & $d_p$ ($\mu$m) & $\rho_p$ (kg/m$^3$) & $v_s$ (cm/s) & Airborne half-life \\
+Species & $d_p$ ($\mu$m) & $\rho_p$ (kg/m$^3$) & $v_s$ (cm/s) & Axis drop (m) \\
 \midrule
-Valley Oak & 22 & 1050 & 0.5 & Long (hours) \\
-Coast Live Oak & 20 & 1050 & 0.4 & Long (hours) \\
-Pine & 58 & 550 & 3.1 & Short (minutes) \\
-Redwood & 30 & 800 & 1.0 & Moderate \\
-Cedar & 45 & 560 & 1.5 & Moderate \\
-Chinese Elm & 28 & 1000 & 1.1 & Moderate \\
-Sycamore & 20 & 1020 & 0.4 & Long (hours) \\
+Valley Oak & 22 & 1050 & 1.5 & 0.8 \\
+Coast Live Oak & 20 & 1050 & 1.3 & 0.6 \\
+Pine & 58 & 550 & 5.6 & 2.8 \\
+Redwood & 30 & 800 & 2.2 & 1.1 \\
+Cedar & 45 & 560 & 3.4 & 1.7 \\
+Chinese Elm & 28 & 1000 & 2.4 & 1.2 \\
+Sycamore & 20 & 1020 & 1.2 & 0.6 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \subsubsection{Tilted Plume: Gravitational Modification}
 
-The settling velocity tilts the plume centerline downward. The effective plume height decreases with downwind distance:
+While the wind carries a grain downwind, the grain also sinks through the air at $v_s$. After a travel time $\tau$ the plume axis has therefore dropped by $v_s\tau$ \citep{csanady1973}:
 \begin{equation}
-H_{eff}(x') = H - \frac{v_{s,i} \cdot x'}{U}
+H_{eff,i}(\tau) = \max\!\left(H - v_{s,i}\,\tau,\; 0\right), \qquad \tau = \frac{x'}{U}\ \text{(uniform wind)},
 \label{eq:tilt}
 \end{equation}
-where $H$ is the initial emission height, $v_{s,i}$ is the species-specific settling velocity, $x'$ is the downwind distance, and $U$ is the wind speed. For heavy Pine pollen in light winds ($U = 2$~m/s), the plume centerline drops by 1~m over just 65~m of travel, causing rapid ground-level concentration increase near the source.
+where $H$ is the emission height and $v_{s,i}$ is the settling velocity of species $i$. For heavy Pine pollen in light winds ($U = 2$~m/s), the plume axis drops by 1~m within 36~m of the tree and reaches the ground about 216~m downwind, which raises the concentration at breathing height near the source.
 
 Substituting into the Gaussian plume (Eq.~\ref{eq:plume}), the species-dependent vertical term becomes:
 \begin{equation}
 V_i(z, x') = \exp\!\left(\!-\frac{(z - H_{eff,i})^2}{2\sigma_z^2}\right) + \exp\!\left(\!-\frac{(z + H_{eff,i})^2}{2\sigma_z^2}\right)
 \end{equation}
 
-\subsubsection{Deposition Velocity and First-Order Decay}
+\subsubsection{Ground Deposition (Source Depletion)}
 
-Pollen removal from the atmosphere occurs through gravitational settling (dry deposition) and impaction on surfaces. The effective decay rate $\lambda_i$ in Eq.~\eqref{eq:advdiff} is species-dependent:
+Tilting the axis alone would keep every grain airborne: the reflected term in $V_i$ returns grains that reach the ground. Real settling grains instead stick to the ground, so the plume must lose them. The rate at which grains land per unit ground area is $v_s$ times the concentration at the ground, $v_s C(z{=}0)$. Dividing by the number of grains in a vertical column of the plume gives the fraction lost per second. For the reflected Gaussian this yields the classical source-depletion model \citep{csanady1973, epa1995isc3}, in which the emission rate seen at travel time $\tau$ is reduced by the factor
 \begin{equation}
-\lambda_i = \frac{v_{d,i}}{H_{mix}}
-\label{eq:decay}
+D_i(\tau) = \exp\!\left[-\int_0^{\tau} v_{s,i}\,\sqrt{\frac{2}{\pi}}\,\frac{1}{\sigma_z}\, \exp\!\left(-\frac{H_{eff,i}^2}{2\sigma_z^2}\right) d\tau'\right],
+\label{eq:depletion}
 \end{equation}
-where $v_{d,i}$ is the total deposition velocity (combining gravitational settling and surface impaction) and $H_{mix}$ is the mixing height. Larger grains have higher deposition velocities, resulting in faster atmospheric removal:
+with $\sigma_z$ and $H_{eff,i}$ evaluated at the same travel time $\tau'$. While the plume is still high above the ground, $D_i \approx 1$; once it has spread or sunk down to the surface, grains are lost steadily. The model evaluates this integral numerically along each plume axis. It takes the deposition velocity equal to $v_s$, which neglects impaction on grass, pavement, and walls; this underestimates removal somewhat, more so for small grains, for which impaction is a larger share of the total.
 
-\begin{equation}
-v_{d,i} = v_{s,i} + v_{imp,i}
-\end{equation}
+\subsubsection{What the Settling Model Omits}
 
-The impaction velocity $v_{imp}$ depends on grain inertia (Stokes number) and surface roughness. For campus-scale transport over grass and pavement, typical values are $v_{imp} \approx 0.2$--$0.5$~cm/s for small grains and $1$--$2$~cm/s for large grains.
-
-\subsubsection{Turbulent Diffusivity}
-
-The lateral ($K_y$) and vertical ($K_z$) eddy diffusivities in Eq.~\eqref{eq:advdiff} are properties of the atmosphere, not the particle. However, the \emph{effective} vertical diffusivity for heavy particles is reduced because gravitational settling counteracts upward turbulent mixing:
-\begin{equation}
-K_{z,eff,i} = K_z \cdot \exp\!\left(-\frac{v_{s,i}}{u_*}\right)
-\label{eq:kz_eff}
-\end{equation}
-where $u_* \approx 0.1$--$0.4$~m/s is the friction velocity. For small Oak pollen ($v_s = 0.5$~cm/s $\ll u_*$), the correction is negligible ($K_{z,eff} \approx K_z$), and the particle behaves as a passive tracer. For heavy Pine pollen ($v_s = 3.1$~cm/s), the effective diffusivity is reduced by $\sim$10\%, confining the plume closer to the ground.
+Settling also slightly reduces the effective vertical turbulent mixing of heavy grains \citep{csanady1973}. We do not apply this correction: $\sigma_z$ is the open-terrain Pasquill--Gifford value for every species. For Pine with a friction velocity of 0.3~m/s the effect would be of order 20\%. Rain washout and humidity effects on grain size are also not modeled (see Future Work).
 
 \subsubsection{Species-Specific Plume Behavior Summary}
 
-Combining these effects, the full species-dependent Gaussian plume is:
+Combining these effects, the species-dependent Gaussian plume used by the model is
 \begin{equation}
-C_i(x',y',z) = \frac{Q_i(t)}{2\pi U \sigma_y \sigma_{z,i}} \exp\!\left(-\frac{y'^2}{2\sigma_y^2}\right) V_i(z, x') \cdot e^{-\lambda_i x'/U}
+C_i(x',y',z) = \frac{Q_i(t)\,D_i(\tau)}{2\pi U \sigma_y \sigma_z} \exp\!\left(-\frac{y'^2}{2\sigma_y^2}\right) V_i(z, \tau),
 \label{eq:full_species_plume}
 \end{equation}
-
-This produces qualitatively different spatial patterns by species:
+where $V_i$ is the vertical profile of Eq.~\eqref{eq:plume} with $H$ replaced by $H_{eff,i}(\tau)$. A non-settling tracer ($v_s=0$) recovers Eq.~\eqref{eq:plume} exactly. Settling therefore has two opposite effects at breathing height: the sinking axis brings grains down to the student sooner, and deposition removes them later. Figure~\ref{fig:species} shows the result in a 2~m/s neutral (class D) wind:
 \begin{itemize}
-    \item \textbf{Oak} ($v_s$ small, $\lambda$ small): Wide, far-reaching plumes. Concentration remains elevated hundreds of meters downwind. Dominates campus-wide background.
-    \item \textbf{Pine} ($v_s$ large, $\lambda$ large): Narrow, rapidly decaying plumes. High concentration within 20--50~m of source, then sharp falloff. Creates localized ``hot spots'' near pine trees.
-    \item \textbf{Redwood/Elm} (intermediate): Moderate plume extent, 50--150~m effective range.
+    \item \textbf{Oak} ($v_s = 1.5$~cm/s): close to a passive tracer. The ground-level peak is 1.3 times the tracer value, and 86\% of the grains are still airborne 300~m downwind.
+    \item \textbf{Pine} ($v_s = 5.6$~cm/s): the peak is 2.3 times the tracer value and occurs closer to the tree (72~m versus 102~m). Beyond about 175~m Pine falls below the tracer, and only 45\% of the grains remain airborne at 300~m. Pine trees therefore create concentrated near-source ``hot spots.''
+    \item \textbf{Redwood} ($v_s = 2.2$~cm/s): intermediate, with a peak 1.4 times the tracer value.
 \end{itemize}
 
 \begin{figure}[H]
 \centering
 \includegraphics[width=\textwidth]{fig2_species_comparison.png}
-\caption{Species-dependent plume shapes due to different settling velocities. Oak pollen (small, light grains) produces wide, far-reaching plumes. Pine pollen (large, heavy grains) creates intense but localized concentration near the source tree.}
+\caption{Species-dependent plume shapes from the settling model (Eqs.~\ref{eq:tilt}--\ref{eq:full_species_plume}) for one tree in a uniform 2~m/s westerly wind, stability class D, $Q = 1000$~grains/s, $H = 6$~m. Top: concentration at breathing height ($z=1.5$~m) for Oak, Pine, and Redwood on one shared color scale. Bottom: the centerline concentration of each, compared with a non-settling tracer. Heavier grains settle faster, so their plume reaches breathing height sooner and peaks higher near the tree, then deposits and falls below the tracer farther downwind.}
 \label{fig:species}
 \end{figure}
 
@@ -362,10 +411,19 @@ F & 0.04 & 0.894 & 0.016 & 0.894 \\
 \end{tabular}
 \end{table}
 
-\subsection{Coupling to the Potential-Flow Wind Field}
+\subsection{Coupling the Plume to the Wind Field: A Segmented Gaussian Plume}
 \label{sec:coupling}
 
-The potential-flow field of Section~\ref{sec:windfield} supplies the wind; the Gaussian plume (Eq.~\eqref{eq:plume}) supplies the dispersion. For each source $i$ at location $(x_i, y_i)$, we sample the local wind $(u_i, v_i)$ from the converged field at that cell and convert it to a local speed $U_i = \sqrt{u_i^2 + v_i^2}$ and direction $\theta_i$. The plume for source $i$ is then evaluated with $(U_i, \theta_i)$ in place of a single campus-wide wind, so each plume bends and stretches according to the flow around its nearby buildings (Figs.~\ref{fig:windflow_ideal}--\ref{fig:windflow_campus}). This is the mechanism by which the building-scale wind structure propagates into the pollen field: a tree in a channeled, high-speed gap produces a stretched, dilute plume, while a tree in a sheltered, low-speed pocket produces a compact, concentrated one. (For comparison, the system also retains a simpler uniform-wind mode with empirical building-downwash corrections, but the potential-flow coupling above is the default.)
+The wind field of Section~\ref{sec:windfield} supplies the velocity; the Gaussian plume (Eq.~\eqref{eq:plume}) supplies the dispersion. A classical Gaussian plume has a \emph{straight} axis fixed by one wind vector at the source, so it cannot follow a streamline that bends around a building or curls into a wake---exactly the structure the Navier--Stokes field produces. We therefore use a \emph{segmented} Gaussian plume whose centerline is the wind-field streamline emanating from each tree.
+
+Concretely, for source $i$ we integrate a streamline through the velocity field $(u,v)$ starting at the tree, stepping a fixed arc length $\Delta s$ with bilinear velocity interpolation until the path leaves the domain, exceeds a maximum length, or closes on itself (a trapped eddy); this polyline is the plume axis. At each receptor we locate the nearest point on that axis, projecting perpendicularly onto the nearest axis segment rather than snapping to a vertex. The along-path arc length $s$ to that point plays the role of the downwind coordinate $x'$ that sets the Pasquill--Gifford spreads $\sigma_y(s)$ and $\sigma_z(s)$; the perpendicular distance to the axis is the crosswind offset $y'$; and the local speed $U$ sampled along the axis sets the dilution. Settling is evaluated on the travel time along the curved axis, $\tau(s)=\int_0^s ds'/U(s')$, in place of $x'/U$ in Eqs.~\eqref{eq:tilt} and~\eqref{eq:depletion}. Grains whose axis crosses slow air in a wake therefore sink farther and deposit more than they would in a uniform wind over the same distance. The contribution of source $i$ is then Eq.~\eqref{eq:full_species_plume} evaluated with $(s, y', U, \tau)$ along its own curved axis. In a uniform wind this reproduces the straight-axis plume to within 0.02\%. A tree in a channeled, high-speed gap thus produces a stretched, dilute plume that follows the gap (Figure~\ref{fig:segmented}), whereas a tree whose streamline feeds a sheltered lee eddy produces a compact, concentrated plume that lingers where the flow recirculates. (Where a source's streamline is too short to trace---for example, deep inside a stagnation pocket---the code falls back to the classical straight-axis plume driven by the local wind at the source. The system also retains a simpler uniform-wind mode with empirical building-downwash corrections \citep{schulman1980}, but the Navier--Stokes coupling above is the default.)
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_segmented_plume.png}
+\caption{The segmented Gaussian plume, illustrated on a single source and one time-averaged \texttt{pimpleFoam} wind field (4~m/s westerly; faint blue lines are wind streamlines, white star is the source tree, a Valley Oak with $v_s = 1.5$~cm/s). (a) A classical straight-axis Gaussian plume fixes its centerline (dashed) to the single wind vector at the source and therefore drives straight through the downwind buildings---unphysical. (b) The segmented plume used by CAM traces the plume axis (dashed) along the local streamline, so it bends into the gap between the two blocks, follows that channel, and then turns north into the lee of the upper block rather than passing through the building. Both panels share a logarithmic concentration scale.}
+\label{fig:segmented}
+\end{figure}
 
 \subsection{Multi-Source Superposition}
 
@@ -374,7 +432,7 @@ By linearity of Eq.~\eqref{eq:advdiff}, the total field from $N$ sources is:
 C_{total}(x,y) = \sum_{i=1}^{N} C_i(x,y)
 \label{eq:superposition}
 \end{equation}
-evaluated via NumPy vectorized broadcasting over the full $120 \times 120$ spatial grid.
+evaluated with vectorized NumPy operations on a $600 \times 600$ receptor grid covering 640~m $\times$ 560~m (cells of about 1.1~m $\times$ 0.9~m). The OpenFOAM wind (1.5~m mesh on campus) is interpolated onto this grid.
 
 \subsection{Building Footprint Masking}
 
@@ -485,7 +543,7 @@ An \emph{Other} tree still emits pollen: rather than being dropped from the disp
 \begin{figure}[H]
 \centering
 \includegraphics[width=\textwidth]{fig3_phenology.png}
-\caption{Phenological emission model. (a) Temporal gate functions $\Gamma_i(t)$ showing blooming intensity across the year for each species. (b) Effective allergenic emission $Q_{eff}(t) = Q_{base} \times W \times \Gamma(t)$. The dashed line marks today (June 25), when most tree species are dormant and only Pine retains weak late-season emission.}
+\caption{Phenological emission model. (a) Temporal gate functions $\Gamma_i(t)$ showing blooming intensity across the year for each species. (b) Effective allergenic emission $Q_{eff}(t) = Q_{base} \times W \times \Gamma(t)$. The dashed line marks June 25, when most tree species are dormant and only Pine retains weak late-season emission.}
 \label{fig:phenology}
 \end{figure}
 
@@ -528,7 +586,7 @@ Rooftops are harder to isolate by color alone than tree canopies, because roofs,
 \subsection{Human-in-the-Loop Calibration}
 \label{sec:hitl}
 
-Both tree and building detections undergo iterative refinement through an interactive map editor: automated detection proposes candidates, and a reviewer corrects them directly on the satellite basemap. For \textbf{trees}, the reviewer can delete false positives (e.g.\ shrubs or shadows mistaken for canopy), relocate a canopy by dragging it to its true position, resize its canopy radius (which rescales that tree's emission via the canopy-area law of Eq.~\eqref{eq:area_scaling}), and reclassify its species---including promoting a generic \emph{Other} tree (Section~\ref{sec:other}) to a specific genus or vice versa. For \textbf{buildings}, the reviewer edits each footprint's name, floor count, position, and shape; footprints are not constrained to axis-aligned rectangles but may be dragged into arbitrary convex quadrilaterals (parallelograms, trapezoids) to match obliquely oriented or non-rectangular rooftops, and rotated freely. Each correction is persisted to the per-campus detection cache that the server serves, so the physical model (emission strengths, indoor exclusion masks, and the potential-flow obstacle field) always reflects the reviewed geometry. For each building the height is taken as (floors $\times$ 3~m), which sets the indoor exclusion volume.
+Both tree and building detections undergo iterative refinement through an interactive map editor: automated detection proposes candidates, and a reviewer corrects them directly on the satellite basemap. For \textbf{trees}, the reviewer can delete false positives (e.g.\ shrubs or shadows mistaken for canopy), relocate a canopy by dragging it to its true position, resize its canopy radius (which rescales that tree's emission via the canopy-area law of Eq.~\eqref{eq:area_scaling}), and reclassify its species---including promoting a generic \emph{Other} tree (Section~\ref{sec:other}) to a specific genus or vice versa. For \textbf{buildings}, the reviewer edits each footprint's name, floor count, position, and shape; footprints are not constrained to axis-aligned rectangles but may be dragged into arbitrary convex quadrilaterals (parallelograms, trapezoids) to match obliquely oriented or non-rectangular rooftops, and rotated freely. Each correction is persisted to the per-campus detection cache that the server serves, so the physical model (emission strengths, indoor exclusion masks, and the building-obstacle wind field) always reflects the reviewed geometry. For each building the height is taken as (floors $\times$ 3~m), which sets the indoor exclusion volume.
 
 \subsection{Multi-Campus Imagery}
 
@@ -561,27 +619,34 @@ On the Gunn campus the detection pipeline maps roughly 900 trees, which we label
 
 \subsection{Seasonal Concentration}
 
-Using a fixed scale (500~grains/m$^3$ = spring peak):
+Using a fixed scale (500~grains/m$^3$ = spring peak), for a 3.5~m/s northwesterly wind in stability class D (using the app's stored northwesterly \texttt{pimpleFoam} campus field):
 \begin{itemize}
-    \item \textbf{April 1} (day 91): $C_{max} = 273$~grains/m$^3$ (55\% of scale); 8 active species
-    \item \textbf{June 25} (day 176): $C_{max} = 30$~grains/m$^3$ (6\%); Pine only
-    \item \textbf{January} (day 15): $C_{max} \approx 0$; all species dormant
+    \item \textbf{April 1} (day 91): $C_{max} = 268$~grains/m$^3$ (54\% of scale); five modeled genera on campus are in bloom (both oaks, Redwood, Sycamore, Pine), plus the \emph{Other} mixture
+    \item \textbf{June 25} (day 176): $C_{max} = 12$~grains/m$^3$ (2\%); Pine and the late-season part of the \emph{Other} mixture
+    \item \textbf{January} (day 15): $C_{max} < 1$~grains/m$^3$; all modeled genera dormant
 \end{itemize}
+Settling matters for these numbers. Without it ($v_s = 0$ for every species), the April and June maxima would be 156 and 4~grains/m$^3$. The maxima occur near trees that stand in slow, sheltered air, where grains have time to sink to breathing height before the wind carries them away. The campus-mean concentration changes much less (by about 20\%).
 
 \subsection{Spatial Patterns}
 
-The concentration field exhibits: (i) plumes bending along the potential-flow streamlines as the wind is diverted around buildings; (ii) zero concentration over building footprints; (iii) locally elevated concentration where flow is channeled between closely spaced buildings; and (iv) elevated concentrations in oak-dense corridors.
+The concentration field exhibits: (i) plumes bending along the Navier--Stokes streamlines as the wind is diverted around buildings, and lingering in the sheltered lee eddies where the flow recirculates; (ii) zero concentration over building footprints; (iii) locally elevated concentration where flow is channeled between closely spaced buildings, consistent with the direction-dependent channeling and the large leeward wakes (23--53\% reversed-flow area) measured in the three-building experiment (Table~\ref{tab:windflow_3bldg}); and (iv) elevated concentrations in oak-dense corridors.
 
 \section{Discussion}
 
-The coupled potential-flow and Gaussian-plume approach is computationally efficient (a few seconds per full field, even with thousands of sources) and suitable for real-time interactive use. It captures how wind is diverted and channeled around buildings, which a spatially uniform wind cannot. Its key physical limitation is that potential flow is inviscid: it produces no turbulent wake or recirculation behind buildings, so pollen trapping in lee zones is not represented; a viscous CFD treatment would be required for that. Other limitations include RGB-only tree-species classification (improvable with hyperspectral data), uniform assumed building heights where floor counts are unknown, and the absence of ground-truth pollen measurements for quantitative validation.
+The coupled approach splits the cost in two. The \texttt{pimpleFoam} wind fields must be computed offline, once per wind direction, because each long time-averaged run takes hours (the deployed app stores eight campus directions; Section~\ref{sec:windfield}). The plume step reuses a stored field: on a laptop, 1{,}000 trees on the $600\times600$ grid take about 45~s, which suits on-demand maps but is not yet real-time. Solving the viscous wind field lets it reproduce not only how wind is diverted, channeled, and accelerated around buildings---which a spatially uniform wind cannot---but also the sheltered recirculation eddies in a building's lee where pollen accumulates.
+
+Two properties of the wind model deserve emphasis as honest limitations. First, although \texttt{pimpleFoam} closes the Reynolds stresses with $k$--$\omega$ SST, the solve is still two-dimensional and does not resolve atmospheric turbulence, whose Reynolds number is $O(10^6)$. The topology of the resulting flow---stagnation, channeling, and leeward recirculation---is physical, but the eddy intensity is that of a two-dimensional URANS model rather than a large-eddy simulation; being two-dimensional, the solve also omits three-dimensional effects such as vortex stretching and flow up and over rooftops. Second, the field is solved in the horizontal plane only and therefore omits building height entirely: each footprint is treated as an obstacle the wind can pass around but never over. In reality building height strongly shapes the flow---taller buildings deflect and accelerate more of the approaching wind, drive vertical downwash and stronger corner and rooftop flows, and cast longer sheltered zones---so two buildings with identical footprints but different heights would produce different local winds that our 2D field cannot distinguish. Capturing both effects would require a fully three-dimensional flow solve together with reliable per-building heights.
+
+Other limitations include RGB-only tree-species classification (improvable with hyperspectral data), the use of an assumed uniform building height for the indoor-exclusion mask where floor counts are unknown, and the absence of ground-truth pollen measurements for quantitative validation.
 
 The human-in-the-loop calibration workflow drove most of the accuracy gain: automated detection alone achieved approximately 75\% precision, improved to $>95\%$ after three interactive correction rounds. For campus-scale applications, then, semi-automated approaches combining algorithmic detection with targeted human verification are more practical than fully autonomous methods.
 
-The fixed annual scale reveals that allergy risk communication should emphasize seasonal context: a June reading of 30~grains/m$^3$ might alarm students if presented without reference to the 500~grains/m$^3$ spring peak that constitutes the actual high-risk period.
+The fixed annual scale reveals that allergy risk communication should emphasize seasonal context: a late-June reading of about 12~grains/m$^3$ might alarm students if presented without reference to the 500~grains/m$^3$ spring peak that constitutes the actual high-risk period.
 
-\subsection{Future Work: Coupling Humidity, Temperature, and Precipitation}
+\subsection{Future Work: Campus Sensor Validation and Environmental Coupling}
 \label{sec:futurework}
+
+The highest-priority next step is field validation with pollen sensors at multiple locations across the campus. A useful deployment would include an upwind reference site, locations near dense tree clusters, wind-channeled passages, and sheltered building wakes. Each station should collect synchronized pollen counts and local meteorological measurements so that the observed spatial and temporal gradients can be compared directly with the modeled concentration field. Reference samples analyzed by microscopy or another species-resolving method would also be needed to calibrate lower-cost automated sensors and distinguish pollen from other airborne particles. Repeated measurements across wind directions and flowering seasons would allow the emission strengths to be calibrated, prediction errors and uncertainty to be quantified, and the route-exposure estimates to be tested against observations.
 
 The current model is driven by wind speed, wind direction, and atmospheric stability class. Relative humidity and temperature are retrieved from the weather service and shown to the user, but they do not yet modify the dispersion calculation (temperature only informs the stability-class estimate). A natural and high-value extension is to couple humidity, temperature, and precipitation into emission and removal, and we outline the intended formulation here as future work rather than as an implemented result.
 
@@ -595,7 +660,7 @@ f_{RH}(RH) = \begin{cases}
 \end{cases}
 \label{eq:rh_emission_fw}
 \end{equation}
-so that emission falls to $\sim$10\% of its dry-air value in foggy, marine-layer conditions. Second, hygroscopic grains swell in humid air, increasing their settling velocity, $d_p(RH) = d_{p,dry}\,[1 + \kappa\,RH/(100-RH)]^{1/3}$ with $v_s \propto d_p^2$, which would enhance near-source deposition. Third, rainfall scavenges airborne pollen, adding a wet-removal term $\lambda_{wet} = \Lambda P^{0.7}$ (with $P$ the rainfall rate) to the first-order decay. Finally, rapid humidity spikes above $\sim$95\% can rupture grains into respirable sub-pollen particles implicated in ``thunderstorm asthma,'' which could be modeled as a conditional secondary source with near-zero settling velocity. Figure~\ref{fig:humidity_fw} illustrates the qualitative form of the emission-suppression and hygroscopic-swelling responses. Implementing and, critically, validating these couplings against measured pollen and weather time series is a priority for future work.
+so that emission falls to $\sim$10\% of its dry-air value in foggy, marine-layer conditions. Second, hygroscopic grains swell in humid air, increasing their settling velocity, $d_p(RH) = d_{p,dry}\,[1 + \kappa\,RH/(100-RH)]^{1/3}$ with $v_s \propto d_p^2$, which would enhance near-source deposition. Third, rainfall scavenges airborne pollen, which could be added as a wet-removal rate $\lambda_{wet} = \Lambda P^{0.7}$ (with $P$ the rainfall rate) alongside the dry-deposition depletion of Eq.~\eqref{eq:depletion}. Finally, rapid humidity spikes above $\sim$95\% can rupture grains into respirable sub-pollen particles implicated in ``thunderstorm asthma,'' which could be modeled as a conditional secondary source with near-zero settling velocity. Figure~\ref{fig:humidity_fw} illustrates the qualitative form of the emission-suppression and hygroscopic-swelling responses. Implementing and, critically, validating these couplings against measured pollen and weather time series is a priority for future work.
 
 \begin{figure}[H]
 \centering
@@ -606,7 +671,7 @@ so that emission falls to $\sim$10\% of its dry-air value in foggy, marine-layer
 
 \section{Conclusion}
 
-We built a complete pipeline for hyperlocal pollen dispersion modeling, from satellite-based source identification, through a potential-flow wind field coupled to Gaussian-plume transport, to path-integrated exposure. The system resolves concentration gradients at meter scale across two campuses of contrasting scale---Gunn High School and the Stanford core---with thousands of individually mapped trees and buildings, and recomputes the full field in a few seconds as wind and season change. Whether the routes it recommends actually reduce measured exposure is the validation step that remains.
+We built a complete pipeline for hyperlocal pollen dispersion modeling, from satellite-based source identification, through a Navier--Stokes wind field coupled to a streamline-following Gaussian-plume transport, to path-integrated exposure. The system resolves concentration gradients at meter scale across two campuses of contrasting scale---Gunn High School and the Stanford core---with thousands of individually mapped trees and buildings, and recomputes the pollen field from stored wind fields as wind and season change. The essential next step is a multi-location campus sensor campaign that tests whether the predicted spatial gradients and lower-exposure routes agree with measured pollen counts.
 
 \section*{Data Availability}
 
@@ -642,6 +707,16 @@ D.~B.~Turner.
 L.~L.~Schulman and J.~S.~Scire.
 \newblock Buoyant line and point source (BLP) dispersion model user's guide.
 \newblock Technical report, Environmental Research and Technology, 1980.
+
+\bibitem[Csanady(1973)]{csanady1973}
+G.~T.~Csanady.
+\newblock \emph{Turbulent Diffusion in the Environment}.
+\newblock D.~Reidel, Dordrecht, 1973.
+
+\bibitem[U.S. EPA(1995)]{epa1995isc3}
+U.S. Environmental Protection Agency.
+\newblock User's guide for the Industrial Source Complex (ISC3) dispersion models, Volume II: Description of model algorithms.
+\newblock EPA-454/B-95-003b, Research Triangle Park, NC, 1995.
 
 \bibitem[Sofiev et al.(2013)]{sofiev2013}
 M.~Sofiev, P.~Siljamo, H.~Ranta, T.~Linkosalo, et al.

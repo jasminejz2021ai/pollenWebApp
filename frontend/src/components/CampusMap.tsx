@@ -126,38 +126,73 @@ function HeatmapOverlay({ heatmap, visible, bounds, buildings }: { heatmap: Heat
 
   useEffect(() => {
     if (overlayRef.current) { map.removeLayer(overlayRef.current); overlayRef.current = null; }
-    if (!visible || !heatmap || !heatmap.points.length) return;
+    if (!visible || !heatmap) return;
+    const hasGrid = !!(heatmap.grid && heatmap.grid.weights?.length);
+    if (!hasGrid && !heatmap.points.length) return;
 
-    const llBounds = L.latLngBounds(bounds);
+    const grid = heatmap.grid;
+    const llBounds = grid
+      ? L.latLngBounds([grid.south, grid.west], [grid.north, grid.east])
+      : L.latLngBounds(bounds);
     const canvas = document.createElement('canvas');
-    canvas.width = 500; canvas.height = 500;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     const south = llBounds.getSouth(), north = llBounds.getNorth();
     const west = llBounds.getWest(), east = llBounds.getEast();
 
-    heatmap.points.forEach((p) => {
-      const px = ((p.lng - west) / (east - west)) * 500;
-      const py = ((north - p.lat) / (north - south)) * 500;
-      const radius = 20 + p.weight * 22;
-      const gradient = ctx.createRadialGradient(px, py, 0, px, py, radius);
-      if (p.weight > 0.7) {
-        gradient.addColorStop(0, 'rgba(220, 38, 38, 0.6)');
-        gradient.addColorStop(0.4, 'rgba(249, 115, 22, 0.35)');
-        gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      } else if (p.weight > 0.3) {
-        gradient.addColorStop(0, 'rgba(249, 115, 22, 0.4)');
-        gradient.addColorStop(0.5, 'rgba(250, 204, 21, 0.2)');
-        gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      } else {
-        gradient.addColorStop(0, 'rgba(250, 204, 21, 0.2)');
-        gradient.addColorStop(0.6, 'rgba(34, 197, 94, 0.1)');
-        gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    if (grid) {
+      const ny = grid.weights.length;
+      const nx = grid.weights[0]?.length || 0;
+      canvas.width = nx;
+      canvas.height = ny;
+      const img = ctx.createImageData(nx, ny);
+      for (let i = 0; i < ny; i++) {
+        const row = grid.weights[ny - 1 - i]; // grid y increases north; canvas y increases down
+        for (let j = 0; j < nx; j++) {
+          const w = row[j];
+          if (w <= 0) continue;
+          const off = (i * nx + j) * 4;
+          let r: number, g: number, b: number, a: number;
+          if (w > 0.7) {
+            r = 220; g = 38; b = 38; a = Math.round(150 + (w - 0.7) * 120);
+          } else if (w > 0.3) {
+            r = 249; g = 115; b = 22; a = Math.round(90 + (w - 0.3) * 120);
+          } else {
+            r = 250; g = 204; b = 21; a = Math.round(40 + w * 120);
+          }
+          img.data[off] = r;
+          img.data[off + 1] = g;
+          img.data[off + 2] = b;
+          img.data[off + 3] = a;
+        }
       }
-      ctx.beginPath(); ctx.fillStyle = gradient;
-      ctx.arc(px, py, radius, 0, Math.PI * 2); ctx.fill();
-    });
+      ctx.putImageData(img, 0, 0);
+    } else {
+      canvas.width = 500;
+      canvas.height = 500;
+      heatmap.points.forEach((p) => {
+        const px = ((p.lng - west) / (east - west)) * 500;
+        const py = ((north - p.lat) / (north - south)) * 500;
+        const radius = 20 + p.weight * 22;
+        const gradient = ctx.createRadialGradient(px, py, 0, px, py, radius);
+        if (p.weight > 0.7) {
+          gradient.addColorStop(0, 'rgba(220, 38, 38, 0.6)');
+          gradient.addColorStop(0.4, 'rgba(249, 115, 22, 0.35)');
+          gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        } else if (p.weight > 0.3) {
+          gradient.addColorStop(0, 'rgba(249, 115, 22, 0.4)');
+          gradient.addColorStop(0.5, 'rgba(250, 204, 21, 0.2)');
+          gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        } else {
+          gradient.addColorStop(0, 'rgba(250, 204, 21, 0.2)');
+          gradient.addColorStop(0.6, 'rgba(34, 197, 94, 0.1)');
+          gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        }
+        ctx.beginPath(); ctx.fillStyle = gradient;
+        ctx.arc(px, py, radius, 0, Math.PI * 2); ctx.fill();
+      });
+    }
 
     // Punch out building footprints: no outdoor pollen exposure at breathing
     // height inside a building. Clearing here prevents neighboring points'
@@ -171,8 +206,8 @@ function HeatmapOverlay({ heatmap, visible, bounds, buildings }: { heatmap: Heat
         if (!poly || poly.length < 3) continue;
         ctx.beginPath();
         poly.forEach(([lat, lng], i) => {
-          const bx = ((lng - west) / (east - west)) * 500;
-          const by = ((north - lat) / (north - south)) * 500;
+          const bx = ((lng - west) / (east - west)) * canvas.width;
+          const by = ((north - lat) / (north - south)) * canvas.height;
           if (i === 0) ctx.moveTo(bx, by); else ctx.lineTo(bx, by);
         });
         ctx.closePath();
@@ -209,26 +244,76 @@ function windSpeedGradientCss(maxSpeed: number): string {
   return `linear-gradient(to top, ${stops.join(', ')})`;
 }
 
-function WindFlowOverlay({ field, visible }: { field: WindFieldResponse | null; visible: boolean }) {
+function pointInBuilding(lat: number, lng: number, buildings: DetectedFeature[]): boolean {
+  for (const b of buildings) {
+    const poly = b.polygon as [number, number][] | undefined;
+    if (!poly || poly.length < 3) continue;
+    let inside = false;
+    for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      const [yi, xi] = poly[i];
+      const [yj, xj] = poly[j];
+      const intersect = ((yi > lat) !== (yj > lat)) &&
+        (lng < (xj - xi) * (lat - yi) / ((yj - yi) || 1e-12) + xi);
+      if (intersect) inside = !inside;
+    }
+    if (inside) return true;
+  }
+  return false;
+}
+
+function clipLineOutsideBuildings(
+  line: { lat: number; lng: number }[],
+  buildings: DetectedFeature[],
+): [number, number][][] {
+  const parts: [number, number][][] = [];
+  let cur: [number, number][] = [];
+  for (const p of line) {
+    if (pointInBuilding(p.lat, p.lng, buildings)) {
+      if (cur.length >= 2) parts.push(cur);
+      cur = [];
+    } else {
+      cur.push([p.lat, p.lng]);
+    }
+  }
+  if (cur.length >= 2) parts.push(cur);
+  return parts;
+}
+
+function WindFlowOverlay({ field, visible, buildings }: { field: WindFieldResponse | null; visible: boolean; buildings: DetectedFeature[] }) {
   if (!visible || !field) return null;
   const maxSpeed = field.arrows.reduce((m, a) => Math.max(m, a.speed), 1);
   const mLat = METERS_PER_DEG_LAT;
+  const streamParts = field.streamlines.flatMap((line, i) =>
+    clipLineOutsideBuildings(line, buildings).map((positions, j) => (
+      <Polyline
+        key={`sl-${i}-${j}`}
+        positions={positions}
+        pathOptions={{ color: '#38bdf8', weight: 1.4, opacity: 0.7, interactive: false }}
+      />
+    ))
+  );
 
   return (
     <>
-      {field.streamlines.map((line, i) => (
-        <Polyline
-          key={`sl-${i}`}
-          positions={line.map((p) => [p.lat, p.lng] as [number, number])}
-          pathOptions={{ color: '#38bdf8', weight: 1.4, opacity: 0.7, interactive: false }}
-        />
-      ))}
-      {field.arrows.map((a, i) => {
+      {streamParts}
+      {field.arrows.filter((a) => !pointInBuilding(a.lat, a.lng, buildings)).map((a, i) => {
         const mLng = mLat * Math.cos((a.lat * Math.PI) / 180);
-        const scale = 14;
+        const scale = 8;
         const dlat = (a.v * scale) / mLat;
         const dlng = (a.u * scale) / mLng;
-        const end: [number, number] = [a.lat + dlat, a.lng + dlng];
+        let end: [number, number] = [a.lat + dlat, a.lng + dlng];
+        if (pointInBuilding(end[0], end[1], buildings)) {
+          let clipped = false;
+          for (let t = 0.7; t >= 0.15; t -= 0.15) {
+            const e: [number, number] = [a.lat + dlat * t, a.lng + dlng * t];
+            if (!pointInBuilding(e[0], e[1], buildings)) {
+              end = e;
+              clipped = true;
+              break;
+            }
+          }
+          if (!clipped) return null;
+        }
         const ang = Math.atan2(dlat, dlng);
         const head = 0.35;
         const left: [number, number] = [
@@ -867,7 +952,7 @@ export default function CampusMap({ heatmap, flora, buildings, campus, onTreeSel
 
         {/* Heatmap overlay */}
         <HeatmapOverlay heatmap={heatmap} visible={showHeatmap} bounds={bounds} buildings={detectedBuildings} />
-        <WindFlowOverlay field={windField} visible={showWindFlow && !windLoading} />
+        <WindFlowOverlay field={windField} visible={showWindFlow && !windLoading} buildings={detectedBuildings} />
 
         {/* Detected building rooftops (SAM segmentation) */}
         {showBuildings && detectedBuildings.map((b, i) => (
@@ -1085,6 +1170,11 @@ export default function CampusMap({ heatmap, flora, buildings, campus, onTreeSel
             </p>
             <p className="text-slate-500">
               vs. Spring peak: {((heatmap as any).pct_of_peak || 0)}%
+            </p>
+            <p className="text-slate-400 text-[10px] mt-0.5">
+              {heatmap.grid_size || 120}×{heatmap.grid_size || 120} grid
+              {heatmap.grid_resolution_m ? ` · ${heatmap.grid_resolution_m} m cells` : ''}
+              {heatmap.flow_model ? ` · ${heatmap.flow_model}` : ''}
             </p>
             <p className="text-slate-400 text-[10px] mt-0.5">
               Scale fixed to 500 grains/m³ (spring max)

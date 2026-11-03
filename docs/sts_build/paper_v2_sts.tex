@@ -1,0 +1,736 @@
+\documentclass[11pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{newtxtext,newtxmath}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+\usepackage[margin=1in]{geometry}
+\usepackage{authblk}
+\usepackage{caption}
+\captionsetup{font={small,stretch=1}}
+\usepackage{setspace}
+\onehalfspacing
+\usepackage{etoolbox}
+\AtBeginEnvironment{table}{\singlespacing}
+\AtBeginEnvironment{thebibliography}{\singlespacing}
+\usepackage{fancyhdr}
+\fancypagestyle{sts}{\fancyhf{}\fancyfoot[R]{\thepage}\renewcommand{\headrulewidth}{0pt}}
+\newcommand{\credit}[1]{\par\smallskip{\footnotesize\itshape #1\par}}
+\usepackage[round]{natbib}
+\usepackage{float}
+
+\bibliographystyle{unsrtnat}
+
+\title{Steady and Transient Building-Resolved Pollen Dispersion on a School Campus: Segmented Gaussian Plumes on RANS Winds and Lagrangian Particles in URANS Winds}
+
+\author[1]{Jasmine J. Zhang}
+\affil[1]{Henry M. Gunn High School, Palo Alto, CA 94306, USA}
+
+\date{October 2026}
+
+\begin{document}
+
+\begin{titlepage}
+\centering
+\vspace*{2.5in}
+{\Large\bfseries Steady and Transient Building-Resolved Pollen Dispersion on a School Campus: Segmented Gaussian Plumes on RANS Winds and Lagrangian Particles in URANS Winds\par}
+\vspace{0.6in}
+{\large Jasmine J. Zhang\par}
+\vspace{0.15in}
+Henry M. Gunn High School, Palo Alto, California\par
+\vfill
+\end{titlepage}
+
+\thispagestyle{empty}
+\section*{Abstract}
+Pollen concentrations on a school campus can change by orders of magnitude over tens of metres, because buildings divert, channel and shelter the wind that carries grains away from each tree. We model this with two coupled wind--dispersion routes built on the same two-dimensional, building-resolving OpenFOAM flow model ($k$--$\omega$ SST closure). In the \emph{steady} route, a time-independent RANS wind field from \texttt{simpleFoam} drives a segmented Gaussian plume whose axis follows the mean streamline from each tree, with Stokes settling represented by a sinking plume axis and source depletion. In the \emph{transient} route, the unsteady URANS wind from \texttt{pimpleFoam}, saved every second, advects stochastic Lagrangian particles whose modelled turbulence is a random walk with diffusivity $\nu_t/Sc_t$ and which settle and deposit under gravity. Both routes approximate the same advection--diffusion--settling equation, and both use the same vertical parameterization because the flow is two-dimensional, so their differences isolate how the horizontal transport is represented. For one Valley Oak upwind of three buildings in a 4~m/s westerly wind, the iteration-averaged steady field differs from the URANS time average by 1.0~m/s (root mean square) near the buildings, mainly because steady RANS lacks the vortex shedding that mixes the wake. The plume and the particles carry the same crosswind-integrated concentration upwind of the buildings and agree within a factor of three at the upwind and gap monitoring sites. They disagree most in the lee of a building that the mean streamline misses, where the plume predicts essentially no pollen, and in the far wake, where the plume is 18 times higher. Satellite detection of trees and rooftops, a phenological emission model and a web application that maps campus pollen from stored wind fields complete the system. None of the predictions has yet been validated against measured pollen counts.
+
+\medskip\noindent\textbf{Keywords:} pollen dispersion; building-resolved wind; RANS; URANS; segmented Gaussian plume; Lagrangian stochastic model; gravitational settling; OpenFOAM
+
+\clearpage
+\pagestyle{sts}
+\pagenumbering{arabic}
+\setcounter{page}{1}
+
+
+%======================================================================
+\section{Introduction}
+%======================================================================
+
+Allergic rhinitis affects 10--30\% of the world's population, and airborne pollen is its dominant outdoor trigger \citep{bousquet2008}. Regional monitoring stations report area-averaged counts over hours to days \citep{sofiev2013}; they cannot resolve the gradients that matter to a student walking between classrooms for five minutes. On a campus those gradients are set by three things: where the trees are, how the wind moves between buildings, and how quickly grains fall out of the air.
+
+The wind is the hardest of the three. A conventional Gaussian plume assumes one uniform wind over the whole domain, which is adequate on open ground but not between buildings, where the wind stagnates against walls, accelerates around corners, is channeled through gaps and recirculates in sheltered wakes. We therefore compute the wind with a building-resolving flow solver first and then transport pollen through it.
+
+A wind field can be computed in two ways, and each calls for a different dispersion model:
+\begin{itemize}
+\item A \textbf{steady} Reynolds-averaged (RANS) solution gives one time-independent mean wind. All turbulent motion, including the large eddies shed by buildings, is represented by a modelled eddy viscosity. A steady mean wind is the natural input for a steady dispersion solution, and we couple it to a \textbf{segmented Gaussian plume} whose axis follows the mean streamline from each tree.
+\item An \textbf{unsteady} RANS (URANS) solution resolves the large, slowly varying motions such as vortex shedding and models only the remaining turbulence. A time-dependent wind is the natural input for a time-dependent dispersion model, and we couple it to \textbf{stochastic Lagrangian particle tracking}, in which each grain is carried by the resolved wind, spread by a random walk representing only the modelled turbulence, and pulled down by gravity.
+\end{itemize}
+Section~\ref{sec:equations} shows that both routes are approximations of the same transport equation, so their results can be compared directly. The contributions of this paper are:
+\begin{enumerate}
+\item a two-dimensional, building-resolving wind model run in both steady (\texttt{simpleFoam}) and transient (\texttt{pimpleFoam}) form on the same mesh, with the convergence behaviour of the steady solver documented (Sections~\ref{sec:numerics}--\ref{sec:flow});
+\item a segmented Gaussian plume with Stokes settling and ground deposition driven by the steady field (Section~\ref{sec:steady_dispersion});
+\item a Lagrangian particle model with settling and deposition driven by the transient field, and a direct comparison of the two routes (Section~\ref{sec:transient_dispersion});
+\item model inputs from satellite-based tree and rooftop detection with human calibration, a phenological emission model and Stokes settling velocities (Section~\ref{sec:inputs}), and a web application that combines them into campus maps (Section~\ref{sec:app}).
+\end{enumerate}
+
+%======================================================================
+\section{Model Formulation}
+\label{sec:equations}
+%======================================================================
+
+\subsection{Wind model}
+
+We model the wind near the ground as an incompressible, turbulent flow in the horizontal plane. Each building footprint is treated as a building of unlimited height, so air passes around buildings but not over them; Appendix~\ref{app:wind} derives the model from the three-dimensional Navier--Stokes equations and explains this reduction. The mean horizontal velocity $\mathbf{U}=(U,V)$ and kinematic pressure $P$ obey the two-dimensional Reynolds-averaged equations
+\begin{equation}
+\nabla\!\cdot\mathbf{U}=0,\qquad
+\frac{\partial\mathbf{U}}{\partial t}+(\mathbf{U}\cdot\nabla)\mathbf{U}=-\nabla P+\nabla\!\cdot\!\left[(\nu+\nu_t)\left(\nabla\mathbf{U}+\nabla\mathbf{U}^{\mathsf T}\right)\right],
+\label{eq:rans}
+\end{equation}
+with $\nu=1.5\times10^{-5}$~m$^2$/s the viscosity of air and $\nu_t$ the turbulent viscosity from the $k$--$\omega$ SST model \citep{menter1994}. Equation~\eqref{eq:rans} is solved in two ways:
+\begin{itemize}
+\item \textbf{Steady RANS} (\texttt{simpleFoam}) drops $\partial\mathbf{U}/\partial t$ and gives one time-independent mean wind. Every eddy, including those shed by the buildings, is modelled through $\nu_t$.
+\item \textbf{URANS} (\texttt{pimpleFoam}) keeps $\partial\mathbf{U}/\partial t$, so the solution resolves large, slow motions such as vortex shedding, and $\nu_t$ represents only the remaining turbulence \citep{iaccarino2003}. Its time average can be compared with the steady wind.
+\end{itemize}
+
+\subsection{Pollen transport}
+
+Pollen grains of 20--60~$\mu$m reach their terminal fall speed within about a millisecond and then follow the air horizontally while sinking through it at the Stokes settling velocity
+\begin{equation}
+v_s=\frac{\rho_p d_p^2 g}{18\mu},
+\label{eq:stokes}
+\end{equation}
+with $\rho_p$ and $d_p$ the grain density and diameter, $g=9.81$~m/s$^2$ and $\mu=1.81\times10^{-5}$~Pa\,s. The mean concentration $C$ of a species then satisfies the advection--diffusion--settling equation
+\begin{equation}
+\frac{\partial C}{\partial t}+\nabla\!\cdot(\mathbf{U}C)-v_s\frac{\partial C}{\partial z}
+=\nabla\!\cdot(\mathbf{K}\nabla C)+\sum_k Q_k\,\delta(\mathbf{x}-\mathbf{x}_k),
+\label{eq:transport}
+\end{equation}
+with a deposition flux $v_sC$ at the ground. Here $\mathbf{U}$ is the wind that is explicitly represented, $\mathbf{K}$ is the eddy diffusivity of the motions that are not, and $Q_k$ is the emission rate of tree $k$ at height $H$. Equation~\eqref{eq:transport} is linear in $C$, so contributions of individual trees add.
+
+\subsection{Two consistent solution routes}
+\label{sec:routes}
+
+The key modelling decision is which part of the turbulence is in $\mathbf{U}$ and which part is in $\mathbf{K}$. Counting the same eddies in both would double the spreading. The two routes used in this paper divide them consistently.
+
+\paragraph{Route 1: steady RANS wind and segmented Gaussian plume.} With the steady mean wind $\overline{\mathbf{U}}(x,y)$ from \texttt{simpleFoam}, all fluctuations belong in $\mathbf{K}$, and Eq.~\eqref{eq:transport} is solved in its steady form. For a slender plume, whose along-wind diffusion is small compared with advection, the steady solution is Gaussian across the plume. Its axis follows the mean streamline from the tree, and its crosswind and vertical widths $\sigma_y(s)$ and $\sigma_z(s)$ grow with the distance $s$ along that streamline according to the Pasquill--Gifford relations \citep{pasquill1961,gifford1961}, which describe the spreading by all atmospheric turbulence. Both the wind and the plume are mean, time-independent descriptions, and the result is a mean concentration map.
+
+\paragraph{Route 2: URANS wind and stochastic Lagrangian particles.} With the resolved unsteady wind $\mathbf{U}(x,y,t)$ from \texttt{pimpleFoam}, the large eddies are already in $\mathbf{U}$, and only the modelled turbulence belongs in $\mathbf{K}$. We take the horizontal diffusivity from the flow solution itself, $K_h=\nu_t/Sc_t$ with a turbulent Schmidt number $Sc_t=0.7$ \citep{tominaga2007}. Equation~\eqref{eq:transport} is then solved by following many particles whose horizontal positions obey the It\^o stochastic differential equations
+\begin{equation}
+dX=\left(U+\frac{\partial K_h}{\partial x}\right)dt+\sqrt{2K_h}\,dW_x,\qquad
+dY=\left(V+\frac{\partial K_h}{\partial y}\right)dt+\sqrt{2K_h}\,dW_y,
+\label{eq:lpt_h}
+\end{equation}
+where $dW$ are independent Wiener increments. Appendix~\ref{app:lpt} shows that the particle ensemble reproduces Eq.~\eqref{eq:transport} and why the drift terms $\partial K_h/\partial x$ and $\partial K_h/\partial y$ are needed. Pasquill--Gifford widths are \emph{not} used horizontally in this route, because they include the large eddies that the URANS wind already resolves.
+
+\paragraph{The vertical direction in both routes.} The wind model is two-dimensional and supplies no vertical velocity or vertical mixing, yet settling and dilution happen in the vertical. Both routes therefore parameterize the vertical identically, using the class-D Pasquill--Gifford $\sigma_z(s)$: as the Gaussian vertical profile in Route~1 and as the equivalent vertical diffusivity $K_z=\sigma_z\,(d\sigma_z/ds)\,|\mathbf{U}|$ in Route~2 (Appendix~\ref{app:lpt}), with $s$ the distance each particle has travelled. Settling and ground deposition are also represented identically (Sections~\ref{sec:steady_dispersion} and~\ref{sec:transient_dispersion}). The two routes therefore differ only in how horizontal transport is represented, which is what the comparison in Section~\ref{sec:comparison} isolates.
+
+The pairing is a choice of consistency, not a mathematical necessity: particles could be tracked in the steady field, and puffs could be released into the transient one. Nor should the two routes give identical time-averaged concentrations. Averaging the transport by a fluctuating wind is not the same as transporting by the averaged wind, so the difference between them is itself a result.
+
+%======================================================================
+\section{Numerical Setup and Verification}
+\label{sec:numerics}
+%======================================================================
+
+\subsection{Test geometry}
+
+The two routes are compared on a controlled three-building layout: two north-side classroom blocks B1 and B2 ($120\times110$~m each) separated by a 60~m north--south gap, and a south-side gymnasium B3 ($140\times100$~m) separated from them by a 60~m east--west gap (Figure~\ref{fig:steady_urans}). One Valley Oak ($v_s=1.53$~cm/s from Eq.~\eqref{eq:stokes} with $d_p=22~\mu$m and $\rho_p=1050$~kg/m$^3$) stands 180~m upwind of B1 at $(-330,20)$~m, with a 4~m canopy radius and an emission height $H=6$~m. The ambient wind is 4~m/s from the west.
+
+\subsection{Mesh and boundary conditions}
+
+The mesh is one cell thick in the vertical, with \texttt{empty} front and back faces, which is OpenFOAM's representation of a two-dimensional problem. The core is a uniform grid of 3.2~m cells over $1120\times960$~m centred on the buildings; building cells are removed with \texttt{subsetMesh}, and the resulting walls are no-slip with wall functions for $k$, $\omega$ and $\nu_t$. In two dimensions the building wakes are long, and on a domain that ends 400~m downstream the wake reached the outer boundary (Section~\ref{sec:steady_conv}). The domain is therefore extended 1500~m downstream by a second block whose cells grow geometrically by about 2\% per cell, from 3.2~m to about 30~m; for oblique winds both downstream sides are extended. The extended meshes have 140{,}700 cells for winds along an axis and 196{,}511 for diagonal winds. The outer boundaries use OpenFOAM's freestream conditions, which impose the ambient wind where air enters and let it leave freely elsewhere. The inflow turbulence intensity is 10\% ($k=0.24$~m$^2$/s$^2$) with a 10~m length scale ($\omega=0.089$~s$^{-1}$), giving an ambient $\nu_t\approx2.7$~m$^2$/s. Both solvers start from a potential-flow field computed with \texttt{potentialFoam}.
+
+\subsection{Steady solver and its convergence}
+\label{sec:steady_conv}
+
+\texttt{simpleFoam} solves the steady form of Eq.~\eqref{eq:rans} with the consistent SIMPLE (SIMPLEC) pressure--velocity algorithm \citep{vandoormaal1984}, bounded linear-upwind convection for $U$, bounded limited-linear convection for $k$ and $\omega$, and under-relaxation factors of 0.9 for $U$ and 0.7 for $k$ and $\omega$.
+
+The steady solver did not converge to a fixed point. We tested three configurations for the westerly case:
+\begin{itemize}
+\item On the original $\pm560\times\pm480$~m domain, the pressure residual fell from $3\times10^{-2}$ to about $10^{-3}$ and then cycled between $2\times10^{-3}$ and $3\times10^{-2}$ for 9000 iterations. Near the buildings the solution changed by only 0.15~m/s (root mean square, RMS) between iterations 6000 and 9000, but within 110~m of the outflow boundary it changed by 0.9~m/s: the long wake was cycling against the boundary.
+\item With first-order upwind convection on the same domain, the solution diverged (speeds above 35~m/s), so a more diffusive scheme is not a remedy.
+\item On the extended domain, the wake leaves through a distant boundary, but the iterations then follow a shedding-like oscillation near the buildings; the pressure residual stays near $2\times10^{-2}$ and the field at a given iteration differs from the average of iterations 6000--9000 by 1.0~m/s RMS within 250~m of the buildings.
+\end{itemize}
+This behaviour is common for steady RANS of bluff bodies: the flow behind them is physically unsteady, so the steady equations have no stable solution that SIMPLE iterations can reach \citep{iaccarino2003}. We therefore use the field averaged over iterations 6000--9000 (\texttt{fieldAverage} with iteration weighting) as the steady wind. It is smooth and reproducible, but it should be understood as an iteration-averaged steady RANS field rather than a converged one.
+
+\subsection{Transient solver}
+
+\texttt{pimpleFoam} solves Eq.~\eqref{eq:rans} with a second-order backward time scheme, the same spatial schemes, and an adaptive time step that keeps the Courant number below 1.5 (typically 0.33--0.4~s). The run starts from the steady solution, develops for 300~s (about one flow-through of the buildings and their near wake), and is then recorded from $t=300$ to $1500$~s. The mid-plane velocity and turbulent viscosity are saved every 1~s for particle tracking, and the time-averaged velocity over 300--1500~s is accumulated with \texttt{fieldAverage}.
+
+%======================================================================
+\section{Wind Field Results}
+\label{sec:flow}
+%======================================================================
+
+\subsection{Steady RANS versus URANS mean}
+
+Figure~\ref{fig:steady_urans} compares the iteration-averaged steady field with the URANS time average. Both show stagnation on the windward faces of B1 and B3, acceleration to about 1.7 times the ambient speed around the outer corners of the cluster, flow through the east--west gap, and a long, slow wake. They differ in the wake. The steady solution has a strong jet leaving the east--west gap, and its slow wake is displaced to the south and recovers slowly, extending well beyond the plotted area. In the URANS solution the shedding eddies mix momentum across the wake: the gap jet is weaker, a large recirculation cell sits about 150~m behind the cluster, and the time-averaged wake is displaced to the north and recovers sooner on its southern side. The RMS difference between the two fields is 1.0~m/s within 250~m of the buildings and 1.2~m/s in the wake from 250 to 1000~m downstream. This is expected behaviour rather than a numerical error: steady RANS of bluff bodies is known to over-predict wake length because it has no resolved shedding \citep{iaccarino2003,franke2007}.
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=0.85\textwidth]{sts_build/img/fig_v2_steady_vs_urans.jpg}
+\caption{Westerly 4~m/s wind around the three buildings (grey; green dot is the oak). (a) Steady RANS (\texttt{simpleFoam}), averaged over iterations 6000--9000. (b) URANS (\texttt{pimpleFoam}), averaged over $t=300$--1500~s. White curves are streamlines of each mean field, and the badge shows the wind direction. The mesh extends 1500~m further east than shown.}
+\label{fig:steady_urans}
+\credit{Graphic created for this project in Python (Matplotlib) from OpenFOAM v2606 simulations, 2026; plotting code written with generative-AI assistance.}
+\end{figure}
+
+\subsection{Sensitivity to wind direction and speed}
+
+To see how the steady wind depends on the ambient conditions, we repeated the steady calculation of Section~\ref{sec:steady_conv} for six directions at 4~m/s and for westerly and northerly winds at 2 and 8~m/s, each on a mesh extended on its downstream side(s), with the same 9000 iterations and the same averaging over iterations 6000--9000. All nine runs show the same behaviour as the westerly case, with the pressure residual levelling off between $0.9\times10^{-2}$ and $2.8\times10^{-2}$. Figure~\ref{fig:dirs} and Table~\ref{tab:windflow_3bldg} summarize the direction results.
+
+Channeling depends strongly on direction. A northerly wind is aligned with the north--south B1--B2 gap and drives 6.0~m/s through it, 1.5 times the ambient speed, whereas the cross-winds from the east, southwest and west leave the same gap nearly stagnant (0.9--1.4~m/s). The east--west gap behaves the other way round: it carries 4.5--5.3~m/s in easterly, southwesterly and westerly winds and only 2.2~m/s when the wind comes from the south or northeast. Opposite directions are not mirror images, because the wake always forms downwind: the northerly wind reverses the flow over 31\% of the near field and the southerly over 16\%, and the easterly and westerly winds give different gap speeds even though the layout is nearly symmetric east--west. A separate wind field is therefore needed for each direction.
+
+Wind speed, by contrast, matters very little to the pattern (Figure~\ref{fig:speeds}). With the inflow turbulence intensity and length scale held fixed, the cases at 2, 4 and 8~m/s differ only in Reynolds number, which is large in all of them, and the gap speeds divided by the ambient speed agree to within 2\% across the three speeds for both directions. This supports computing one field per direction and scaling it linearly with speed, as the web application does (Section~\ref{sec:app}).
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=0.85\textwidth]{sts_build/img/fig_windflow_3bldg_directions_steady.jpg}
+\caption{Steady RANS (\texttt{simpleFoam}, averaged over iterations 6000--9000) flow around the three buildings for a 4~m/s wind from six directions. Compass badges show the direction the wind comes from; colour is speed and black curves are streamlines. Each mesh is extended 1500~m on its downstream side(s); only the near field is shown.}
+\label{fig:dirs}
+\credit{Graphic created for this project in Python (Matplotlib) from OpenFOAM v2606 simulations, 2026; plotting code written with generative-AI assistance.}
+\end{figure}
+
+\begin{table}[tbp]
+\centering
+\caption{Steady RANS flow around three buildings at 4~m/s: mean speed in the north--south B1--B2 gap, in the east--west B1/B2--B3 gap, and the fraction of the near-field fluid area ($\pm280\times\pm240$~m) with reversed flow.}
+\label{tab:windflow_3bldg}
+\begin{tabular}{lccc}
+\toprule
+Wind from & B1--B2 (m/s) & B1/B2--B3 (m/s) & Reversed flow (\%) \\
+\midrule
+N ($0^\circ$) & 6.0 & 3.5 & 31 \\
+NE ($45^\circ$) & 3.1 & 2.2 & 23 \\
+E ($90^\circ$) & 1.0 & 5.3 & 25 \\
+S ($180^\circ$) & 2.2 & 2.2 & 16 \\
+SW ($225^\circ$) & 0.9 & 5.0 & 21 \\
+W ($270^\circ$) & 1.4 & 4.5 & 21 \\
+\bottomrule
+\end{tabular}
+\credit{Table created for this project from OpenFOAM v2606 simulation results, 2026.}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=0.85\textwidth]{sts_build/img/fig_windflow_3bldg_speeds_steady.jpg}
+\caption{Steady RANS flow for westerly (top) and northerly (bottom) winds at 2, 4 and 8~m/s on one shared colour scale. The pattern is nearly identical at the three speeds; only the magnitude scales with the ambient wind.}
+\label{fig:speeds}
+\credit{Graphic created for this project in Python (Matplotlib) from OpenFOAM v2606 simulations, 2026; plotting code written with generative-AI assistance.}
+\end{figure}
+
+\subsection{Campus wind field}
+
+The same URANS model applied to the named academic core of Gunn High School (Figure~\ref{fig:campus}) shows how a real campus differs from the three-building test. The closely spaced buildings act as one large obstacle: the flow between them is weak, and reversed flow covers about 29\% of the displayed area in a southwesterly wind and 48\% in a westerly. The wakes change strongly with direction, so the sheltered areas, and with them the areas where pollen can accumulate, move as the wind turns. The web application stores campus wind fields of this kind for each direction (Section~\ref{sec:app}).
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=0.85\textwidth]{sts_build/img/fig_windflow_campus.jpg}
+\caption{URANS time-averaged wind over the named academic core of Gunn High School for 4~m/s southwesterly (left) and westerly (right) winds on a 1.5~m mesh. Reversed flow covers about 29\% and 48\% of the displayed area.}
+\label{fig:campus}
+\credit{Graphic created for this project in Python (Matplotlib) from OpenFOAM v2606 simulations, 2026; plotting code written with generative-AI assistance.}
+\end{figure}
+
+%======================================================================
+\section{Model Inputs}
+\label{sec:inputs}
+%======================================================================
+
+The dispersion models need, for every tree, its position, canopy size and species, its emission rate on a given day and the settling velocity of its pollen, and, for every building, its footprint. The comparison in Sections~\ref{sec:steady_dispersion} and~\ref{sec:transient_dispersion} uses a single tree and reports concentration per unit emission rate, so it needs only the settling velocity; the campus maps of Section~\ref{sec:app} need all of them.
+
+\subsection{Trees and buildings from satellite imagery}
+\label{sec:satellite}
+
+
+Tree positions, canopy sizes and species, and building footprints, are extracted from satellite imagery and then corrected by a human reviewer.
+
+\subsubsection{Imagery}
+
+The Gunn campus is covered by Esri World Imagery at about 0.5~m per pixel ($557\times637$~m, $1600\times1398$ pixels). The Stanford core uses USGS NAIP imagery, stitched from Web-Mercator tiles. A campus is defined only by its geographic bounds, so the pipeline applies to any site.
+
+\subsubsection{Tree canopies}
+
+Canopy pixels are classified with colour thresholds calibrated on 771 trees labelled by hand:
+\begin{equation}
+\text{tree}=(g_e>4)\wedge(35<\bar I<155)\wedge(r<165)\wedge(b<125),
+\end{equation}
+where $g_e=g-(r+b)/2$ is the green excess and $\bar I=(r+g+b)/3$ the brightness. Touching canopies are separated by marker-controlled watershed segmentation on the distance transform of the canopy mask \citep{beucher1992}. An alternative detector smooths a ``tree-ness'' score $S=\max(g_e,0)\max(155-\bar I,0)/120$ with a Gaussian ($\sigma=4$~px) and takes local maxima at least 7~px apart as tree centres, estimating each radius from the fall-off of the score.
+
+\subsubsection{Building rooftops}
+
+Rooftops, pavement and dry ground overlap in colour, so buildings are detected with the Segment Anything Model (SAM) \citep{kirillov2023}. SAM proposes class-agnostic masks on overlapping tiles; masks are kept if their colour is roof-like (grey, white or red tile, not vegetation), their size is building-scale and their shape is compact. Each kept mask is reduced to a rotated minimum-area rectangle. Tree candidates whose canopy disk lies more than half inside a building footprint are discarded as rooftop false positives; on the dense Stanford core this removed about 43\% of the raw canopy detections (from about 9{,}900 to 5{,}650).
+
+\subsubsection{Human-in-the-loop calibration}
+\label{sec:hitl}
+
+Automated detections are reviewed in an interactive map editor. For trees, the reviewer deletes false positives such as shrubs and shadows, moves canopies to their true positions, resizes them (which rescales emission through Eq.~\eqref{eq:emission}) and assigns species. For buildings, the reviewer edits names, floor counts, positions and shapes, including rotated and non-rectangular quadrilaterals. Every correction is saved to the campus data that the server uses, so emissions, indoor masks and wind-model obstacles always reflect the reviewed geometry. Species proportions on the Gunn campus are anchored to the 2009 arborist inventory of 455 numbered trees \citep{pausd2009}: Valley Oak 25.5\%, Coast Redwood 20.2\%, Coast Live Oak 15.4\%, Cedar 5.9\%, Western Sycamore 4.6\% and Chinese Elm 4.4\%, with the remainder assigned to \emph{Other}. Stanford canopies are labelled against the most abundant genera reported for that campus \citep{stanfordtrees,stanfordfacops}. Detection accuracy has not been measured against an independent ground truth; the reviewed maps are the best available description of the campuses, not a validated inventory.
+
+\subsection{Pollen emission and phenology}
+\label{sec:phenology}
+
+
+The emission rate of tree $i$ of species $j$ on day $t$ is
+\begin{equation}
+Q_i(t)=Q_{\mathrm{ref},j}\,\operatorname{clip}\!\left(\left(\frac{r_i}{r_0}\right)^2,0.1,10\right)W_j\,\Gamma_j(t),
+\label{eq:emission}
+\end{equation}
+where $Q_{\mathrm{ref},j}$ is a reference rate for the species (Table~\ref{tab:emission} in Appendix~\ref{app:emission}), $r_i$ is the mapped canopy radius, $r_0=4$~m, and the clip prevents an edited radius from producing implausible emission. $W_j$ is an allergenic potency weight (0--5), so the model output is a potency-weighted concentration rather than a raw grain count. The seasonal gate is a truncated Gaussian,
+\begin{equation}
+\Gamma_j(t)=\begin{cases}\exp\!\left[-\dfrac{(t-t_{p,j})^2}{2\sigma_{t,j}^2}\right] & t_{s,j}\le t\le t_{e,j},\\[4pt] 0 & \text{otherwise,}\end{cases}
+\label{eq:gate}
+\end{equation}
+with $t$ the day of the year; the season parameters and the resulting emission curves are given in Appendix~\ref{app:emission}. The reference rates, potencies and season dates are representative values chosen for the Bay Area flora; season definitions follow \citet{bastl2018}. They have not been calibrated against local pollen counts. Trees whose species cannot be identified are assigned to a generic \emph{Other} class with a moderate emission rate, mid-range potency and a broad spring season.
+
+\subsection{Grain properties and settling velocities}
+\label{sec:grains}
+
+Settling velocities follow from Eq.~\eqref{eq:stokes} with representative grain diameters and densities (Table~\ref{tab:pollen_physics}). Pine and cedar grains carry air bladders and are light for their size, yet pine settles fastest (5.6~cm/s, about 3.6 times faster than Valley Oak) because $v_s$ grows with the square of the diameter. Measured settling velocities of real, non-spherical grains can differ from the Stokes value by tens of percent.
+
+\begin{table}[htbp]
+\centering
+\caption{Representative grain properties and Stokes settling velocities. The last column is the axis drop after 100~m of travel in a 2~m/s wind (50~s).}
+\label{tab:pollen_physics}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Species & $d_p$ ($\mu$m) & $\rho_p$ (kg/m$^3$) & $v_s$ (cm/s) & Axis drop (m) \\
+\midrule
+Valley Oak & 22 & 1050 & 1.5 & 0.8 \\
+Coast Live Oak & 20 & 1050 & 1.3 & 0.6 \\
+Pine & 58 & 550 & 5.6 & 2.8 \\
+Redwood & 30 & 800 & 2.2 & 1.1 \\
+Cedar & 45 & 560 & 3.4 & 1.7 \\
+Chinese Elm & 28 & 1000 & 2.4 & 1.2 \\
+Sycamore & 20 & 1020 & 1.2 & 0.6 \\
+\bottomrule
+\end{tabular}
+\credit{Table created for this project, 2026; settling velocities computed from Eq.~(2).}
+\end{table}
+
+%======================================================================
+\section{Steady Dispersion: Segmented Gaussian Plume with Settling}
+\label{sec:steady_dispersion}
+%======================================================================
+
+\subsection{Plume formulation with settling}
+
+For a point source at height $H$ in a uniform wind $U$, the steady solution of Eq.~\eqref{eq:transport} with ground reflection is the Gaussian plume
+\begin{equation}
+C(x',y',z)=\frac{Q}{2\pi U\sigma_y\sigma_z}\exp\!\left(-\frac{y'^2}{2\sigma_y^2}\right)
+\left[\exp\!\left(-\frac{(z-H)^2}{2\sigma_z^2}\right)+\exp\!\left(-\frac{(z+H)^2}{2\sigma_z^2}\right)\right],
+\label{eq:plume}
+\end{equation}
+with $x'$ the downwind and $y'$ the crosswind distance, and $\sigma_y=a_yx'^{\,b_y}$, $\sigma_z=a_zx'^{\,b_z}$ the Pasquill--Gifford widths for stability class D (neutral), which is used throughout this paper (Table~\ref{tab:pg}). Settling enters in two ways. A grain that has travelled for a time $\tau$ has sunk by $v_s\tau$, so the plume axis descends \citep{csanady1973},
+\begin{equation}
+H_\mathrm{eff}(\tau)=\max(H-v_s\tau,\,0).
+\label{eq:tilt}
+\end{equation}
+and grains that reach the ground stick to it at the flux $v_sC(z{=}0)$, which depletes the plume by the factor \citep{csanady1973,epa1995isc3}
+\begin{equation}
+D(\tau)=\exp\!\left[-\int_0^\tau v_s\sqrt{\frac{2}{\pi}}\,\frac{1}{\sigma_z}\exp\!\left(-\frac{H_\mathrm{eff}^2}{2\sigma_z^2}\right)d\tau'\right].
+\label{eq:depletion}
+\end{equation}
+The settling plume is Eq.~\eqref{eq:plume} with $Q$ replaced by $QD(\tau)$ and $H$ by $H_\mathrm{eff}(\tau)$. Appendix~\ref{app:plume} shows how wind speed, stability and settling velocity shape a single plume in a uniform wind.
+
+\subsection{Segmented plume on the steady RANS wind}
+\label{sec:segmented}
+
+A straight-axis plume uses one wind vector at the source and would pass straight through downwind buildings. In the segmented plume, the axis is the streamline of the steady wind $\overline{\mathbf{U}}$ traced from the tree with bilinear interpolation. At each receptor, the nearest point on the axis supplies the along-axis distance $s$ (used in place of $x'$ in $\sigma_y$ and $\sigma_z$), the perpendicular offset $y'$ and the local speed $U(s)$. Settling uses the travel time along the curved axis, $\tau(s)=\int_0^s ds'/U(s')$, in Eqs.~\eqref{eq:tilt} and~\eqref{eq:depletion}, so grains whose axis crosses slow air sink farther and deposit more. In a uniform wind the segmented plume reproduces Eq.~\eqref{eq:plume} to within 0.02\%. Concentration inside buildings is set to zero.
+
+Figure~\ref{fig:plume_steady} shows the oak's plume on the steady field. The axis passes south of B1, through the east--west gap and into the wake, where it bends north. Because the axis enters the slow wake, the dilution factor $1/U$ grows there and the plume concentration rises again downstream of the gap, and the long travel time in slow air deposits grains steadily. This is the main weakness of the segmented plume: in recirculating air, the mean streamline is a poor description of where grains actually go.
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=0.73\textwidth]{sts_build/img/fig_v2_plume_steady.jpg}
+\caption{Segmented Gaussian plume of one Valley Oak on the steady RANS wind: $C/Q$ at 1.5~m with settling. Faint curves are streamlines of the steady wind, and the badge shows the wind direction (from the west).}
+\label{fig:plume_steady}
+\credit{Graphic created for this project in Python (Matplotlib) from OpenFOAM v2606 simulations, 2026; plotting code written with generative-AI assistance.}
+\end{figure}
+
+%======================================================================
+\section{Transient Dispersion: Lagrangian Particles with Settling}
+\label{sec:transient_dispersion}
+%======================================================================
+
+\subsection{Particle model}
+
+Grains are released uniformly over the oak's canopy disk at $H=6$~m at 200 grains per second, starting at flow time $t=300$~s, and followed for 1200~s with a time step of 0.25~s. The velocity $U,V$ and diffusivity $K_h=\nu_t/0.7$ are interpolated bilinearly on a 5~m grid and linearly between the 1~s snapshots, and Eqs.~\eqref{eq:lpt_h} are integrated with the Euler--Maruyama scheme, including the drift $\nabla K_h$. A horizontal step that would end inside a building is rejected. Vertically, each grain sinks at $v_s$ and takes a random step with the Pasquill--Gifford diffusivity $K_z(s)$ of Section~\ref{sec:routes}. A grain that steps below the ground is deposited with probability $v_s\sqrt{2\pi}\,\Delta t/\sigma_\mathrm{step}$, where $\sigma_\mathrm{step}=\sqrt{2K_z\Delta t}$, and is otherwise reflected; this reproduces the deposition flux $v_sC(0)$ of the plume model. Grains leaving the 5~m grid ($-560\le x\le1200$~m, $|y|\le480$~m) are counted as exported. The concentration per unit emission rate, $C/Q$, is the number of grains in the 0--3~m layer in each 5~m cell, averaged over the last 600~s; deposition is counted over the same window.
+
+Of the 240{,}000 grains released, 22\% were deposited, 36\% were exported and 42\% were still airborne at the end. As a check that the averaging window is long enough, the crosswind-integrated concentration from the first and second halves of the window differs by at most 18\% upwind of $x=1000$~m.
+
+\subsection{Instantaneous and mean fields}
+
+Figure~\ref{fig:lpt_snap} shows the particle cloud at four times, with each grain coloured by the speed of the resolved wind carrying it. In the first 30~s the grains move as a narrow puff toward B1. By 180~s they have reached the cluster, and the fastest grains (6--7~m/s) are those caught in the jet through the east--west gap. By 600~s the cloud has split at the cluster: part passes north of B1 and B2, part goes through the east--west gap, and part is drawn into the recirculation behind B3. The eddies shed into the wake then carry whole patches of grains far from the mean streamline, such as the fast-moving patch near $(650,-250)$~m, while the grains drawn into the wake behind B1 and B2 drift at under 1~m/s and linger there. Vertically, the parameterized mixing keeps grains near the tree close to the 6~m release height and spreads those far downstream over 0--20~m. Settling at 1.5~cm/s (about 9~m in 600~s) acts slowly against this mixing, so the oak's grains mostly deposit gradually along the whole path.
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=0.85\textwidth]{sts_build/img/fig_v2_lpt_snapshots.jpg}
+\caption{Lagrangian pollen grains from one Valley Oak in the URANS wind, 30, 180, 600 and 1200~s after release begins. Each grain is coloured by its transport speed, the magnitude of the resolved URANS wind at its position at that instant (the random turbulent step is not included).}
+\label{fig:lpt_snap}
+\credit{Graphic created for this project in Python (Matplotlib) from OpenFOAM v2606 simulations, 2026; plotting code written with generative-AI assistance.}
+\end{figure}
+
+\subsection{Comparison of the two routes}
+\label{sec:comparison}
+
+We compare the time-averaged particle concentration with the segmented plume, both expressed as $C/Q$ in the 0--3~m layer, at six virtual monitoring sites (Table~\ref{tab:sites}; 10~m averaging disks). These are model outputs at hypothetical sensor positions, not measurements. Upwind of B1 the two agree closely in the crosswind-integrated concentration, as they should: the flow there is nearly uniform and both routes use the same vertical model. The particle plume is nevertheless wider, so its centreline concentration at site S1 is 2.6 times lower: the ambient $K_h=\nu_t/Sc_t\approx3.9$~m$^2$/s spreads grains faster near the tree than the Pasquill--Gifford $\sigma_y$. The particles also accumulate in the nearly stagnant north--south slot between B1 and B2, which the plume axis bypasses. Downstream the two routes diverge. The particles fill the whole wake, including the lee of B3, which the mean streamline never reaches; at site S4 the plume gives $C/Q\approx10^{-9}$~s\,m$^{-3}$ against $2.6\times10^{-5}$ for the particles. In the far wake the plume stays concentrated because its axis lies in slow air, whereas the URANS eddies spread the particles across the wake and carry many of them out of the domain; at site S6 the plume is 18 times higher. Deposition follows the same pattern: within the grid the plume deposits 41\% of the emission and the particles 28\%.
+
+
+\begin{table}[tbp]
+\centering
+\caption{Concentration per unit emission rate in the 0--3~m layer ($C/Q$, $10^{-6}$~s\,m$^{-3}$) and deposition flux per unit emission ($F/Q$, $10^{-6}$~m$^{-2}$) at virtual monitoring sites, from the segmented plume on the steady RANS wind and from Lagrangian particles in the URANS wind. The oak is at $(-330,20)$~m.}
+\label{tab:sites}
+\begin{tabular}{lrrrrrr}
+\toprule
+Site & $x$ (m) & $y$ (m) & $C/Q$ plume & $C/Q$ particles & $F/Q$ plume & $F/Q$ particles \\
+\midrule
+S1 upwind of B1 & -200 & 20 & 1565 & 605 & 23.5 & 9.5 \\
+S2 B1--B3 gap & 0 & -20 & 90.2 & 110 & 1.4 & 1.7 \\
+S3 lee of B2 & 200 & 60 & 9 & 29.3 & 0.14 & 0.26 \\
+S4 lee of B3 & 150 & -100 & $<0.01$ & 25.7 & $<0.01$ & 0.36 \\
+S5 near wake & 400 & 0 & 141 & 51.1 & 2.2 & 0.62 \\
+S6 far wake & 900 & 0 & 115 & 6.2 & 1.8 & 0.051 \\
+\bottomrule
+\end{tabular}
+\credit{Table created for this project from the simulation results of Sections 6 and 7, 2026.}
+\end{table}
+
+Multiplying by an emission rate converts these values to concentrations. For example, a Valley Oak at peak bloom with $Q=550$~grains/s (Table~\ref{tab:emission}) gives $C=550\,(C/Q)$~grains/m$^3$.
+
+%======================================================================
+\section{Web Application and Exposure}
+\label{sec:app}
+%======================================================================
+
+The web application maps potency-weighted pollen concentration at breathing height ($z=1.5$~m) over the campus for the current wind, stability class and date. It sums segmented plumes from all trees in season (Eq.~\eqref{eq:emission}) on a $600\times600$ receptor grid, zeroes concentration inside buildings, and reads the wind from stored OpenFOAM fields for eight compass directions at 3.5~m/s, choosing the direction nearest the requested one (never more than 22.5$^\circ$ away) and scaling linearly with speed. Exposure along a walking path at $v_w=1.4$~m/s is the dose $D=\int C\,ds/v_w$, mapped to Low ($D<50$), Moderate (50--200), High (200--500) and Very High ($>500$~grain\,s/m$^3$) categories. These thresholds are illustrative and have not been tied to clinical outcomes.
+
+The stored campus fields are currently URANS time averages from \texttt{pimpleFoam} (averaged over 60--300~s and less converged than the cases in this paper, with 0.2--0.6~m/s RMS change between 240 and 300~s). Under the framework of Section~\ref{sec:routes}, the consistent input for the plume is the steady RANS field, and replacing the stored fields with iteration-averaged \texttt{simpleFoam} fields on extended domains is planned. With the stored northwesterly field, the fixed annual colour scale (500~grains/m$^3$ at the spring peak) gives a campus maximum of 268~grains/m$^3$ on April~1, 12~grains/m$^3$ on June~25 and below 1~grain/m$^3$ in mid-January.
+
+%======================================================================
+\section{Discussion and Limitations}
+\label{sec:discussion}
+%======================================================================
+
+\paragraph{Which route to use.} The steady route is cheap: once a steady wind is stored, a campus map with a thousand trees takes under a minute, which suits an interactive application. Its weakness is recirculating air. The segmented plume follows a single mean streamline, so it cannot place pollen in a sheltered region that the streamline misses (site S4), and it over-predicts concentration where its axis lies in slow wake air (sites S5 and S6). The transient route represents these regions far better, because the shed eddies carry grains across the wake, but it needs a time-resolved wind for every case and many particles per tree. A practical system can use the steady route for maps and the transient route to check or correct it in wake regions.
+
+\paragraph{Steady RANS convergence.} The steady solver did not converge for this bluff-body flow, and the steady wind used here is an average over SIMPLE iterations. Averaging over iterations is not the same as averaging over time, and a different averaging window or relaxation would give a somewhat different field. The URANS time average is the better-founded mean wind, but it is far more expensive.
+
+\paragraph{Two-dimensional flow.} Treating buildings as infinitely tall removes flow over roofs and downwash, and two-dimensional wakes are longer and more coherent than three-dimensional ones. The vertical mixing and settling in both routes are parameterized (Pasquill--Gifford $\sigma_z$), not computed. Real building heights and a three-dimensional solve would change wake lengths and near-wall concentrations.
+
+\paragraph{Particle model.} $K_h=\nu_t/Sc_t$ uses a constant $Sc_t=0.7$, whereas reported values for urban dispersion range from about 0.2 to 1.3 \citep{tominaga2007}. The random-walk model is first order (a diffusion limit) and is less accurate close to the source, where the travel time is shorter than the Lagrangian time scale \citep{wilson1996}. The averaging window covers 600~s of flow from one URANS run.
+
+\paragraph{Inputs and validation.} Emission rates, potencies and season dates are representative, species are assigned partly by proportion rather than identified individually, and settling velocities are Stokes values for spherical grains. Above all, no prediction in this paper has been compared with measured pollen.
+
+%======================================================================
+\section{Future Work}
+\label{sec:future}
+%======================================================================
+
+The most important next step is a field campaign with pollen samplers at sites like those in Table~\ref{tab:sites}: an upwind reference, a channeled gap, the lee of a building and the near wake, with synchronized local wind measurements and microscopy to identify species. Such data would calibrate emission rates and test whether the steady or transient route better predicts the measured gradients. Further steps are steady RANS fields for all eight campus directions on extended domains in the web application; a three-dimensional solve with building heights for a subset of the campus; and coupling humidity, temperature and rain into emission and removal. Humidity could suppress emission through a factor $f_{RH}$, swell grains and increase $v_s$, and rain could add a wet-removal rate (Figure~\ref{fig:humidity_fw}). None of these couplings is in the current model.
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=0.85\textwidth]{sts_build/img/fig4_humidity.jpg}
+\caption{Proposed humidity coupling (future work; not part of the current model). (a) Emission suppression factor. (b) Hygroscopic swelling of grain diameter. (c) Resulting increase in settling velocity.}
+\label{fig:humidity_fw}
+\credit{Graphic created for this project in Python (Matplotlib) from the model equations, 2026.}
+\end{figure}
+
+%======================================================================
+\section{Conclusion}
+%======================================================================
+
+We built two consistent ways of predicting pollen dispersion between campus buildings from the same two-dimensional OpenFOAM flow model: a steady RANS wind driving a segmented Gaussian plume with settling, and an unsteady URANS wind driving stochastic Lagrangian particles with settling, with the modelled turbulence divided so that no eddies are counted twice. For one oak upwind of three buildings, the two routes carry the same crosswind-integrated concentration upwind and agree within a factor of three in the channeled gap, but differ strongly in building lees and in the far wake, where the steady mean streamline is a poor guide to where grains go. Together with satellite-mapped trees and buildings and a phenological emission model, the steady route powers a campus pollen map; the transient route shows where that map is least reliable. Measured pollen counts are needed to test both.
+
+\section*{Data Availability}
+
+Source code and campus data are available in the project repository \citep{zhang2026code}, and the web application is publicly accessible \citep{zhang2026app}. The OpenFOAM case generators (\texttt{build\_paper\_steady\_cases.py}), the particle model (\texttt{lpt\_transient.py}) and the figure script (\texttt{make\_v2\_figures.py}) reproduce Sections~\ref{sec:numerics}--\ref{sec:transient_dispersion}.
+
+\section*{Acknowledgments}
+
+The author thanks the Palo Alto Unified School District for access to campus tree inventory records.
+
+\clearpage
+\appendix
+
+\section{Derivation of the Two-Dimensional Wind Model}
+\label{app:wind}
+
+\subsection*{Three-dimensional incompressible flow}
+
+Near the ground the wind is incompressible and, over a few hundred metres, unaffected by Earth's rotation. It obeys the incompressible Navier--Stokes equations,
+\begin{equation}
+\frac{\partial u_i}{\partial x_i}=0,\qquad
+\frac{\partial u_i}{\partial t}+u_j\frac{\partial u_i}{\partial x_j}
+=-\frac{\partial p}{\partial x_i}+\nu\frac{\partial^2 u_i}{\partial x_j\partial x_j},
+\label{eq:ns3d}
+\end{equation}
+with $u_i=(u,v,w)$ the velocity, $p$ the kinematic pressure and $\nu=1.5\times10^{-5}$~m$^2$/s the kinematic viscosity of air. For a 10~m building in a 4~m/s wind the Reynolds number is about $3\times10^6$; the flow is fully turbulent and cannot be resolved down to its smallest eddies on a campus-scale mesh.
+
+\subsection*{Reynolds averaging and the $k$--$\omega$ SST closure}
+
+Writing $u_i=U_i+u_i'$, with $U_i$ the mean and $u_i'$ the fluctuation, and averaging Eq.~\eqref{eq:ns3d} gives the Reynolds-averaged equations. With the Boussinesq eddy-viscosity hypothesis,
+\begin{equation}
+\frac{\partial U_i}{\partial x_i}=0,\qquad
+\frac{\partial U_i}{\partial t}+U_j\frac{\partial U_i}{\partial x_j}
+=-\frac{\partial P}{\partial x_i}+\frac{\partial}{\partial x_j}\!\left[(\nu+\nu_t)\left(\frac{\partial U_i}{\partial x_j}+\frac{\partial U_j}{\partial x_i}\right)\right],
+\label{eq:rans3d}
+\end{equation}
+where $P$ absorbs the isotropic part of the Reynolds stress. The turbulent viscosity,
+\begin{equation}
+\nu_t=\frac{a_1k}{\max(a_1\omega,\,SF_2)},
+\end{equation}
+is computed from transport equations for the turbulent kinetic energy $k$ and the specific dissipation rate $\omega$ (the $k$--$\omega$ SST model of \citet{menter1994}). The meaning of $U_i$ depends on how Eq.~\eqref{eq:rans3d} is solved:
+\begin{itemize}
+\item \textbf{Steady RANS.} Dropping $\partial U_i/\partial t$ gives a single time-independent field, interpreted as the long-time mean wind. Every eddy, including those shed by the buildings, is modelled through $\nu_t$.
+\item \textbf{URANS.} Keeping $\partial U_i/\partial t$ lets the solution develop large-scale unsteadiness, such as alternating vortex shedding, that is much slower than the modelled turbulence \citep{iaccarino2003}. The resolved field $U_i(\mathbf{x},t)$ then carries the large eddies, and $\nu_t$ represents only the remainder. Averaging $U_i(\mathbf{x},t)$ over time gives a mean wind that can be compared with the steady solution.
+\end{itemize}
+
+\subsection*{Reduction to two dimensions}
+
+Satellite imagery supplies building footprints but not reliable heights, and a three-dimensional solve over a whole campus at metre resolution is expensive. We therefore treat each footprint as a building of unlimited height: air may pass around a building but not over it, $W=0$ and $\partial/\partial z=0$. Equations~\eqref{eq:rans3d} then reduce to the two-dimensional form Eq.~\eqref{eq:rans} for $(U,V)$ in the horizontal plane, and the $k$ and $\omega$ equations reduce in the same way. This is a geometric simplification, not a claim that campus buildings are infinitely tall. It removes flow over roofs, downwash and three-dimensional vortex stretching; its consequences are discussed in Section~\ref{sec:discussion}.
+
+\section{The Lagrangian Stochastic Model}
+\label{app:lpt}
+
+Each particle obeys the It\^o stochastic differential equations
+\begin{equation}
+dX_i=\left(U_i+\frac{\partial K_i}{\partial x_i}\right)dt+\sqrt{2K_i}\,dW_i,\qquad i=x,y,z,
+\label{eq:lpt_all}
+\end{equation}
+with no summation over $i$, $(U_x,U_y,U_z)=(U,V,-v_s)$ and $(K_x,K_y,K_z)=(K_h,K_h,K_z)$. Equation~\eqref{eq:lpt_h} is its horizontal part. The probability density $p(\mathbf{x},t)$ of a particle's position obeys the Fokker--Planck equation
+\begin{equation}
+\frac{\partial p}{\partial t}=-\sum_i\frac{\partial}{\partial x_i}\!\left[\left(U_i+\frac{\partial K_i}{\partial x_i}\right)p\right]+\sum_i\frac{\partial^2(K_ip)}{\partial x_i^2}
+=-\sum_i\frac{\partial (U_ip)}{\partial x_i}+\sum_i\frac{\partial}{\partial x_i}\!\left(K_i\frac{\partial p}{\partial x_i}\right).
+\end{equation}
+Because $\nabla\!\cdot\mathbf{U}=0$ and $v_s$ is constant, this is exactly Eq.~\eqref{eq:transport} for a diagonal diffusivity. The concentration from grains released at rate $Q$ is therefore $Q$ times the time-integrated density, and counting particles in cells estimates $C$. The drift terms $\partial K_i/\partial x_i$ are what make the two right-hand sides equal. Without them the particles would obey $\partial_i^2(K_ip)$ instead of $\partial_i(K_i\partial_ip)$ and would accumulate where the diffusivity is low, violating the well-mixed condition \citep{legg1982,thomson1987,wilson1996}.
+
+In the vertical, the Pasquill--Gifford width $\sigma_z(s)$ of a plume after a travel distance $s$ corresponds to the diffusivity
+\begin{equation}
+K_z=\frac{1}{2}\frac{d\sigma_z^2}{dt}=\sigma_z\frac{d\sigma_z}{ds}\,|\mathbf{U}|,
+\end{equation}
+because $ds/dt=|\mathbf{U}|$ along the path. Each particle uses its own travelled distance $s$, so a particle at a given point has the same vertical spread as the plume of Route~1 at that distance from the tree, and $\partial K_z/\partial z=0$.
+
+\section{Emission Parameters}
+\label{app:emission}
+
+Table~\ref{tab:emission} lists the reference emission rates and potency weights of Eq.~\eqref{eq:emission}, and Table~\ref{tab:species} the season parameters of Eq.~\eqref{eq:gate}. Figure~\ref{fig:phenology} shows the resulting seasonal gates and potency-weighted emission for each species.
+
+\begin{table}[htbp]
+\centering
+\caption{Reference emission rates and potency weights.}
+\label{tab:emission}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Species & $Q_\mathrm{ref}$ (grains/s) & $W$ \\
+\midrule
+Valley Oak & 550 & 4.5 \\
+Coast Live Oak & 500 & 4.0 \\
+Coast Redwood & 300 & 2.5 \\
+Cedar & 400 & 3.0 \\
+Pine & 400 & 2.0 \\
+Chinese Elm & 350 & 3.0 \\
+Western Sycamore & 400 & 3.5 \\
+Canary Island Palm & 350 & 3.0 \\
+Olive & 600 & 5.0 \\
+Eucalyptus & 250 & 2.0 \\
+\bottomrule
+\end{tabular}
+\credit{Table created for this project, 2026; representative values, not calibrated against local counts.}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{Phenological parameters (day of year): season start $t_s$, end $t_e$, peak $t_p$ and width $\sigma_t$.}
+\label{tab:species}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Species & $t_s$ & $t_e$ & $t_p$ & $\sigma_t$ \\
+\midrule
+Valley Oak & 60 & 120 & 95 & 21 \\
+Coast Live Oak & 60 & 120 & 91 & 21 \\
+Redwood & 32 & 91 & 60 & 21 \\
+Cedar & 274 & 335 & 305 & 21 \\
+Pine & 91 & 181 & 135 & 30 \\
+Chinese Elm & 244 & 305 & 274 & 21 \\
+Sycamore & 74 & 121 & 100 & 18 \\
+Canary Island Palm & 74 & 135 & 105 & 20 \\
+Olive & 105 & 150 & 128 & 18 \\
+Eucalyptus & 1 & 120 & 60 & 30 \\
+\bottomrule
+\end{tabular}
+\credit{Table created for this project, 2026; season definitions following \citet{bastl2018}.}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=0.85\textwidth]{sts_build/img/fig3_phenology.jpg}
+\caption{(a) Seasonal gates $\Gamma_j(t)$. (b) Potency-weighted emission $Q_\mathrm{ref}W\Gamma(t)$. The dashed line marks June 25.}
+\label{fig:phenology}
+\credit{Graphic created for this project in Python (Matplotlib) from the model equations, 2026.}
+\end{figure}
+
+\section{Gaussian Plume Behaviour in a Uniform Wind}
+\label{app:plume}
+
+Table~\ref{tab:pg} lists the Pasquill--Gifford coefficients; stability is estimated from wind speed and cloud cover \citep{turner1964}. Stronger winds dilute and stretch a plume, unstable conditions (class A) spread it rapidly and stable conditions (class F) keep it narrow and concentrated (Figure~\ref{fig:wind_stability}).
+
+\begin{table}[htbp]
+\centering
+\caption{Pasquill--Gifford coefficients used by the model ($\sigma$ in m, $x'$ in m).}
+\label{tab:pg}
+\begin{tabular}{@{}ccccc@{}}
+\toprule
+Class & $a_y$ & $b_y$ & $a_z$ & $b_z$ \\
+\midrule
+A & 0.22 & 0.894 & 0.20 & 0.894 \\
+B & 0.16 & 0.894 & 0.12 & 0.894 \\
+C & 0.11 & 0.894 & 0.08 & 0.894 \\
+D & 0.08 & 0.894 & 0.06 & 0.894 \\
+E & 0.06 & 0.894 & 0.03 & 0.894 \\
+F & 0.04 & 0.894 & 0.016 & 0.894 \\
+\bottomrule
+\end{tabular}
+\credit{Table created for this project, 2026; Pasquill--Gifford stability classes \citep{pasquill1961,gifford1961}.}
+\end{table}
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=0.85\textwidth]{sts_build/img/fig1_wind_stability.jpg}
+\caption{Gaussian plume concentration at breathing height for one Valley Oak in a uniform westerly wind ($Q=1000$~grains/s, $H=6$~m, with settling). Top: wind speed (class D). Bottom: stability class (3.5~m/s). Each panel has its own colour scale.}
+\label{fig:wind_stability}
+\credit{Graphic created for this project in Python (Matplotlib) from the model equations, 2026.}
+\end{figure}
+
+Settling has two opposite effects at breathing height: the sinking axis brings grains down sooner, and deposition removes them later. In a 2~m/s class-D wind (Figure~\ref{fig:species}), the Valley Oak plume ($v_s=1.5$~cm/s) is close to a passive tracer: its ground-level peak is 1.3 times the tracer value, and 86\% of the grains are still airborne 300~m downwind. Pine ($v_s=5.6$~cm/s) peaks at 2.3 times the tracer value and closer to the tree (72~m against 102~m), falls below the tracer beyond about 175~m, and keeps only 45\% of its grains airborne at 300~m. Redwood ($v_s=2.2$~cm/s) is intermediate, with a peak 1.4 times the tracer value.
+
+\begin{figure}[tbp]
+\centering
+\includegraphics[width=0.85\textwidth]{sts_build/img/fig2_species_comparison.jpg}
+\caption{Settling plumes for Oak, Pine and Redwood in a uniform 2~m/s wind (class D, $Q=1000$~grains/s, $H=6$~m). Top: concentration at 1.5~m on one shared scale. Bottom: centreline concentration compared with a non-settling tracer.}
+\label{fig:species}
+\credit{Graphic created for this project in Python (Matplotlib) from the model equations, 2026.}
+\end{figure}
+
+\clearpage
+\begin{thebibliography}{99}
+
+\bibitem[Zhang(2026a)]{zhang2026code}
+J.~J. Zhang.
+\newblock pollenWebApp: source code and campus data.
+\newblock \url{https://github.com/jasminejz2021ai/pollenWebApp}, 2026.
+
+\bibitem[Zhang(2026b)]{zhang2026app}
+J.~J. Zhang.
+\newblock Campus pollen web application.
+\newblock \url{https://pollen-web-app-seven.vercel.app/}, 2026.
+
+
+\bibitem[Bousquet et al.(2008)]{bousquet2008}
+J.~Bousquet, N.~Khaltaev, A.~A.~Cruz, et al.
+\newblock Allergic rhinitis and its impact on asthma (ARIA) 2008 update.
+\newblock \emph{Allergy}, 63(S86):8--160, 2008.
+
+\bibitem[Sofiev et al.(2013)]{sofiev2013}
+M.~Sofiev, P.~Siljamo, H.~Ranta, et al.
+\newblock A numerical model of birch pollen emission and dispersion in the atmosphere. Description of the emission module.
+\newblock \emph{International Journal of Biometeorology}, 57:45--58, 2013.
+
+\bibitem[Menter(1994)]{menter1994}
+F.~R.~Menter.
+\newblock Two-equation eddy-viscosity turbulence models for engineering applications.
+\newblock \emph{AIAA Journal}, 32(8):1598--1605, 1994.
+
+\bibitem[Iaccarino et al.(2003)]{iaccarino2003}
+G.~Iaccarino, A.~Ooi, P.~A.~Durbin, M.~Behnia.
+\newblock Reynolds averaged simulation of unsteady separated flow.
+\newblock \emph{International Journal of Heat and Fluid Flow}, 24:147--156, 2003.
+
+\bibitem[Pasquill(1961)]{pasquill1961}
+F.~Pasquill.
+\newblock The estimation of the dispersion of windborne material.
+\newblock \emph{Meteorological Magazine}, 90:33--49, 1961.
+
+\bibitem[Gifford(1961)]{gifford1961}
+F.~A.~Gifford.
+\newblock Use of routine meteorological observations for estimating atmospheric dispersion.
+\newblock \emph{Nuclear Safety}, 2:47--51, 1961.
+
+\bibitem[Tominaga and Stathopoulos(2007)]{tominaga2007}
+Y.~Tominaga and T.~Stathopoulos.
+\newblock Turbulent Schmidt numbers for CFD analysis with various types of flowfield.
+\newblock \emph{Atmospheric Environment}, 41:8091--8099, 2007.
+
+\bibitem[Legg and Raupach(1982)]{legg1982}
+B.~J.~Legg and M.~R.~Raupach.
+\newblock Markov-chain simulation of particle dispersion in inhomogeneous flows: the mean drift velocity induced by a gradient in Eulerian velocity variance.
+\newblock \emph{Boundary-Layer Meteorology}, 24:3--13, 1982.
+
+\bibitem[Thomson(1987)]{thomson1987}
+D.~J.~Thomson.
+\newblock Criteria for the selection of stochastic models of particle trajectories in turbulent flows.
+\newblock \emph{Journal of Fluid Mechanics}, 180:529--556, 1987.
+
+\bibitem[Wilson and Sawford(1996)]{wilson1996}
+J.~D.~Wilson and B.~L.~Sawford.
+\newblock Review of Lagrangian stochastic models for trajectories in the turbulent atmosphere.
+\newblock \emph{Boundary-Layer Meteorology}, 78:191--210, 1996.
+
+\bibitem[Van Doormaal and Raithby(1984)]{vandoormaal1984}
+J.~P.~Van~Doormaal and G.~D.~Raithby.
+\newblock Enhancements of the SIMPLE method for predicting incompressible fluid flows.
+\newblock \emph{Numerical Heat Transfer}, 7:147--163, 1984.
+
+\bibitem[Franke et al.(2007)]{franke2007}
+J.~Franke, A.~Hellsten, H.~Schl\"unzen, B.~Carissimo (eds.).
+\newblock \emph{Best Practice Guideline for the CFD Simulation of Flows in the Urban Environment}.
+\newblock COST Action 732, 2007.
+
+\bibitem[Turner(1964)]{turner1964}
+D.~B.~Turner.
+\newblock A diffusion model for an urban area.
+\newblock \emph{Journal of Applied Meteorology}, 3(1):83--91, 1964.
+
+\bibitem[Csanady(1973)]{csanady1973}
+G.~T.~Csanady.
+\newblock \emph{Turbulent Diffusion in the Environment}.
+\newblock D.~Reidel, Dordrecht, 1973.
+
+\bibitem[U.S. EPA(1995)]{epa1995isc3}
+U.S. Environmental Protection Agency.
+\newblock User's guide for the Industrial Source Complex (ISC3) dispersion models, Volume II: Description of model algorithms.
+\newblock EPA-454/B-95-003b, 1995.
+
+\bibitem[Bastl et al.(2018)]{bastl2018}
+K.~Bastl, M.~Kmenta, U.~E.~Berger.
+\newblock Defining pollen seasons: background and recommendations.
+\newblock \emph{Current Allergy and Asthma Reports}, 18:73, 2018.
+
+\bibitem[Beucher and Meyer(1992)]{beucher1992}
+S.~Beucher and F.~Meyer.
+\newblock The morphological approach to segmentation: the watershed transformation.
+\newblock In \emph{Mathematical Morphology in Image Processing}, pp.~433--481, 1992.
+
+\bibitem[Kirillov et al.(2023)]{kirillov2023}
+A.~Kirillov, E.~Mintun, N.~Ravi, et al.
+\newblock Segment Anything.
+\newblock In \emph{Proceedings of the IEEE/CVF International Conference on Computer Vision}, 2023.
+
+\bibitem[PAUSD(2009)]{pausd2009}
+Palo Alto Unified School District.
+\newblock Gunn High School arborist survey and tree inventory.
+\newblock Technical report, PAUSD Facilities Department, 2009.
+
+\bibitem[Trees of Stanford(2026)]{stanfordtrees}
+Trees of Stanford and Environs.
+\newblock \url{https://trees.stanford.edu/}, accessed 2026.
+
+\bibitem[Stanford LBRE(2026)]{stanfordfacops}
+Stanford Land, Buildings \& Real Estate, Facilities Operations.
+\newblock Stanford Trees: campus urban forest inventory.
+\newblock \url{https://facops.stanford.edu/stanford-trees}, accessed 2026.
+
+\end{thebibliography}
+
+\end{document}

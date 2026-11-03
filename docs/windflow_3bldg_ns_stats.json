@@ -1,0 +1,137 @@
+{
+  "model": "2D incompressible URANS, OpenFOAM pimpleFoam with k-omega SST, nu = 1.5e-5 m2/s, freestream boundary, U time-averaged after spin-up",
+  "buildings": [
+    {
+      "name": "B1 west classroom",
+      "rect": [
+        -150.0,
+        10.0,
+        -30.0,
+        120.0
+      ]
+    },
+    {
+      "name": "B2 east classroom",
+      "rect": [
+        30.0,
+        10.0,
+        150.0,
+        120.0
+      ]
+    },
+    {
+      "name": "B3 south gym",
+      "rect": [
+        -50.0,
+        -150.0,
+        90.0,
+        -50.0
+      ]
+    }
+  ],
+  "direction_panel_4mps_ns": [
+    {
+      "direction_deg": 0.0,
+      "direction": "N",
+      "U_inf_mps": 4.0,
+      "alley_mps": 4.626224697841844,
+      "courtyard_mps": 2.774947492330127,
+      "reversed_fraction": 0.5263816475495308,
+      "fluid_max_mps": 6.03548708940154
+    },
+    {
+      "direction_deg": 45.0,
+      "direction": "NE",
+      "U_inf_mps": 4.0,
+      "alley_mps": 3.271122010705666,
+      "courtyard_mps": 1.8904209977240853,
+      "reversed_fraction": 0.2909280500521376,
+      "fluid_max_mps": 7.0863790671608795
+    },
+    {
+      "direction_deg": 90.0,
+      "direction": "E",
+      "U_inf_mps": 4.0,
+      "alley_mps": 0.5427334153588562,
+      "courtyard_mps": 3.738233551928958,
+      "reversed_fraction": 0.4120264164059784,
+      "fluid_max_mps": 4.811654816146692
+    },
+    {
+      "direction_deg": 180.0,
+      "direction": "S",
+      "U_inf_mps": 4.0,
+      "alley_mps": 2.3193022602250046,
+      "courtyard_mps": 1.543790525134934,
+      "reversed_fraction": 0.40896767466110534,
+      "fluid_max_mps": 4.630117267933338
+    },
+    {
+      "direction_deg": 225.0,
+      "direction": "SW",
+      "U_inf_mps": 4.0,
+      "alley_mps": 0.5450593019102327,
+      "courtyard_mps": 5.743055357269478,
+      "reversed_fraction": 0.22509558567952728,
+      "fluid_max_mps": 7.745621504594868
+    },
+    {
+      "direction_deg": 270.0,
+      "direction": "W",
+      "U_inf_mps": 4.0,
+      "alley_mps": 0.762142089465925,
+      "courtyard_mps": 2.9948656075492015,
+      "reversed_fraction": 0.42551268682655546,
+      "fluid_max_mps": 4.4961678727216405
+    }
+  ],
+  "speed_panel_two_directions_ns": {
+    "W": [
+      {
+        "direction_deg": 270.0,
+        "direction": "W",
+        "U_inf_mps": 2.0,
+        "alley_mps": 1.0069197989013279,
+        "courtyard_mps": 0.6270913602981727
+      },
+      {
+        "direction_deg": 270.0,
+        "direction": "W",
+        "U_inf_mps": 4.0,
+        "alley_mps": 0.762142089465925,
+        "courtyard_mps": 2.9948656075492015
+      },
+      {
+        "direction_deg": 270.0,
+        "direction": "W",
+        "U_inf_mps": 8.0,
+        "alley_mps": 3.5019385601491333,
+        "courtyard_mps": 5.008858330411232
+      }
+    ],
+    "N": [
+      {
+        "direction_deg": 0.0,
+        "direction": "N",
+        "U_inf_mps": 2.0,
+        "alley_mps": 2.263900265867688,
+        "courtyard_mps": 1.3532379730590216
+      },
+      {
+        "direction_deg": 0.0,
+        "direction": "N",
+        "U_inf_mps": 4.0,
+        "alley_mps": 4.626224697841844,
+        "courtyard_mps": 2.774947492330127
+      },
+      {
+        "direction_deg": 0.0,
+        "direction": "N",
+        "U_inf_mps": 8.0,
+        "alley_mps": 10.079584312009498,
+        "courtyard_mps": 6.023994282529355
+      }
+    ]
+  },
+  "notes": "No-slip building walls generate vorticity and lee-side recirculation (reversed-flow fraction > 0). Each speed is a separate solve; the time-averaged field is close to, but not exactly, linear in U_inf."
+}

@@ -1,0 +1,110 @@
+{
+  "model": "2D incompressible Navier-Stokes (Re_eff ~ 280), projection method",
+  "buildings": [
+    {
+      "name": "B1 west classroom",
+      "rect": [
+        -150.0,
+        10.0,
+        -30.0,
+        120.0
+      ]
+    },
+    {
+      "name": "B2 east classroom",
+      "rect": [
+        30.0,
+        10.0,
+        150.0,
+        120.0
+      ]
+    },
+    {
+      "name": "B3 south gym",
+      "rect": [
+        -50.0,
+        -150.0,
+        90.0,
+        -50.0
+      ]
+    }
+  ],
+  "comparison_westerly_4mps": {
+    "reversed_fraction_pf": 0.0,
+    "reversed_fraction_ns": 0.04887035106013208
+  },
+  "direction_panel_4mps_ns": [
+    {
+      "direction_deg": 0.0,
+      "direction": "N",
+      "U_inf_mps": 4.0,
+      "alley_mps": 6.793845547888737,
+      "courtyard_mps": 3.4944159479013313,
+      "reversed_fraction": 0.040389294403892946,
+      "fluid_max_mps": 8.260861465541845
+    },
+    {
+      "direction_deg": 45.0,
+      "direction": "NE",
+      "U_inf_mps": 4.0,
+      "alley_mps": 4.379544815754127,
+      "courtyard_mps": 3.8679741611230076,
+      "reversed_fraction": 0.021063607924921793,
+      "fluid_max_mps": 9.374875813983442
+    },
+    {
+      "direction_deg": 90.0,
+      "direction": "E",
+      "U_inf_mps": 4.0,
+      "alley_mps": 0.6667121104235857,
+      "courtyard_mps": 6.2604102145699025,
+      "reversed_fraction": 0.04775808133472367,
+      "fluid_max_mps": 7.667191629405775
+    },
+    {
+      "direction_deg": 180.0,
+      "direction": "S",
+      "U_inf_mps": 4.0,
+      "alley_mps": 5.561186122752711,
+      "courtyard_mps": 2.0861555421476066,
+      "reversed_fraction": 0.0483837330552659,
+      "fluid_max_mps": 7.475460565709973
+    },
+    {
+      "direction_deg": 225.0,
+      "direction": "SW",
+      "U_inf_mps": 4.0,
+      "alley_mps": 3.975870593275819,
+      "courtyard_mps": 4.7129272090287015,
+      "reversed_fraction": 0.02099409106708377,
+      "fluid_max_mps": 10.239557248456958
+    },
+    {
+      "direction_deg": 270.0,
+      "direction": "W",
+      "U_inf_mps": 4.0,
+      "alley_mps": 0.6403676092086229,
+      "courtyard_mps": 6.332046920198867,
+      "reversed_fraction": 0.04887035106013208,
+      "fluid_max_mps": 7.511103228210358
+    }
+  ],
+  "speed_panel_westerly_ns": [
+    {
+      "U_inf_mps": 2.0,
+      "alley_mps": 0.32018368714458184,
+      "courtyard_mps": 3.166023205733188
+    },
+    {
+      "U_inf_mps": 4.0,
+      "alley_mps": 0.6403676092086229,
+      "courtyard_mps": 6.332046920198867
+    },
+    {
+      "U_inf_mps": 8.0,
+      "alley_mps": 1.2807355475527793,
+      "courtyard_mps": 12.664094677107736
+    }
+  ],
+  "notes": "No-slip building walls generate vorticity and lee-side recirculation (reversed-flow fraction > 0), which the inviscid potential-flow model cannot produce. Steady laminar NS at fixed Re_eff is homogeneous in U_inf, so the field scales linearly with ambient speed."
+}

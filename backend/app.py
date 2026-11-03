@@ -18,6 +18,7 @@ from flask_cors import CORS
 from engine.dispersion import superpose_sources, superpose_sources_varwind, wind_components, trace_streamline
 from engine.potential_flow import solve_potential_flow
 from engine.navier_stokes import solve_navier_stokes_cached
+from engine.openfoam_wind import sample_openfoam_wind
 from engine.phenology import (
     BOTANICAL_CATALOG,
     build_flora_matrix,
@@ -32,18 +33,35 @@ from engine.path_integration import (
 )
 from api.weather_service import fetch_current_wind, build_wind_override
 from api.pollen_service import fetch_pollen_forecast, get_current_upi, upi_to_clinical_level
+from api import feedback_store
 from data.campus_data import get_campus, CAMPUSES, DEFAULT_CAMPUS
 
 app = Flask(__name__, static_folder='static', static_url_path='/static')
 CORS(app)
 
 # Grid configuration: covers the FULL map area for each campus.
-GRID_SIZE = 120
+# Concentration / building mask / path dose use a 600×600 campus grid
+# (~1.1 m cells). Navier-Stokes is solved on a coarser wind mesh and
+# interpolated up: a 600×600 viscous solve is ~100× slower (25× cells and
+# a 5× smaller CFL step) and would freeze the interactive map.
+GRID_SIZE = 600
+WIND_GRID_SIZE = 200
 GRID_EXTENT_X = 320.0  # meters E-W from center
 GRID_EXTENT_Y = 280.0  # meters N-S from center
-_x_lin = np.linspace(-GRID_EXTENT_X, GRID_EXTENT_X, GRID_SIZE)
-_y_lin = np.linspace(-GRID_EXTENT_Y, GRID_EXTENT_Y, GRID_SIZE)
-GRID_X, GRID_Y = np.meshgrid(_x_lin, _y_lin)
+
+
+def _make_grid(n: int):
+    x = np.linspace(-GRID_EXTENT_X, GRID_EXTENT_X, n)
+    y = np.linspace(-GRID_EXTENT_Y, GRID_EXTENT_Y, n)
+    return np.meshgrid(x, y)
+
+
+GRID_X, GRID_Y = _make_grid(GRID_SIZE)
+WIND_X, WIND_Y = _make_grid(WIND_GRID_SIZE)
+GRID_DX = 2.0 * GRID_EXTENT_X / (GRID_SIZE - 1)
+GRID_DY = 2.0 * GRID_EXTENT_Y / (GRID_SIZE - 1)
+WIND_DX = 2.0 * GRID_EXTENT_X / (WIND_GRID_SIZE - 1)
+WIND_DY = 2.0 * GRID_EXTENT_Y / (WIND_GRID_SIZE - 1)
 
 # Fixed scale: peak spring concentration (April with all oaks active)
 # This ensures summer shows as low relative to spring peak
@@ -70,8 +88,11 @@ def resolve_receptor_height():
 def resolve_flow_mode():
     """Read the ?flow= query param.
 
-    ns        (default) — 2D incompressible Navier-Stokes around buildings
-              (stagnation, Venturi channeling, and lee-side eddies).
+    ns        (default) — OpenFOAM pimpleFoam (2D k-omega SST URANS) when a
+              cached Gunn field exists and the live wind is near the solved
+              direction; otherwise the in-house projection NS solver.
+    openfoam  — force the pimpleFoam cache (ignore direction tolerance).
+    python-ns — force the in-house projection solver.
     potential — inviscid Laplace / potential flow (fast, no eddies).
     uniform   — one campus-wide wind + empirical building-downwash.
     """
@@ -80,6 +101,10 @@ def resolve_flow_mode():
         return "uniform"
     if raw in ("potential", "potential-flow", "laplace"):
         return "potential"
+    if raw in ("openfoam", "pimple", "pimplefoam", "of"):
+        return "openfoam"
+    if raw in ("python-ns", "inhouse", "projection"):
+        return "python-ns"
     return "ns"
 
 
@@ -208,24 +233,23 @@ def compute_concentration_field(campus: dict, wind_data: dict, current_day: int,
     if flow_mode != "uniform" and detected_buildings:
         # Building-resolving wind field, then a segmented Gaussian plume
         # whose centerline follows the local streamline from each tree.
-        # Default wind is incompressible Navier-Stokes; flow=potential keeps
-        # the faster inviscid Laplace solve.
-        building_mask = _rasterize_buildings(detected_buildings, center_lat, center_lon, mplat, mplon)
-        u_inf, v_inf = wind_components(wind_data["speed"], wind_data["direction"])
-        if flow_mode == "potential":
-            u_field, v_field = solve_potential_flow(building_mask, u_inf, v_inf)
-        else:
-            dx = 2.0 * GRID_EXTENT_X / (GRID_SIZE - 1)
-            dy = 2.0 * GRID_EXTENT_Y / (GRID_SIZE - 1)
-            u_field, v_field = solve_navier_stokes_cached(
-                building_mask, u_inf, v_inf, dx, dy)
+        # Default wind is OpenFOAM pimpleFoam when a cached field exists;
+        # otherwise the in-house projection NS on WIND_GRID, upsampled to 600.
+        building_mask = _rasterize_buildings(
+            detected_buildings, center_lat, center_lon, mplat, mplon)
+        u_field, v_field, used = _wind_on_grid(
+            campus, wind_data, flow_mode, GRID_X, GRID_Y, building_mask)
+        compute_concentration_field.last_flow_model = used
         concentration = superpose_sources_varwind(
             GRID_X, GRID_Y, flora_matrix, u_field, v_field,
             GRID_EXTENT_X, GRID_EXTENT_Y, current_day,
             wind_data.get("stability_class", "D"), receptor_height,
+            solid=building_mask,
+            ambient_uv=wind_components(wind_data["speed"], wind_data["direction"]),
         )
     else:
         building_mask = None
+        compute_concentration_field.last_flow_model = "uniform"
         concentration = superpose_sources(
             GRID_X, GRID_Y,
             flora_matrix,
@@ -253,13 +277,85 @@ def compute_concentration_field(campus: dict, wind_data: dict, current_day: int,
     return concentration
 
 
-def _rasterize_buildings(detected_buildings, center_lat, center_lon, mplat, mplon):
+def _wind_on_grid(campus, wind_data, flow_mode, grid_x, grid_y, building_mask=None):
+    """Return (u, v, model_name) on grid_x/grid_y.
+
+    Prefers the OpenFOAM pimpleFoam cache. The in-house solver still runs on
+    the 200×200 wind mesh and is resampled if the cache cannot be used.
+    """
+    u_inf, v_inf = wind_components(wind_data["speed"], wind_data["direction"])
+    if flow_mode == "potential":
+        mask = building_mask if building_mask is not None and building_mask.shape == grid_x.shape else None
+        if mask is None:
+            mask = _rasterize_on_wind_mesh(campus)
+            u_w, v_w = solve_potential_flow(mask, u_inf, v_inf)
+            return _resample_field(u_w, grid_x.shape[0]), _resample_field(v_w, grid_x.shape[0]), "potential"
+        return (*solve_potential_flow(mask, u_inf, v_inf), "potential")
+
+    if flow_mode != "python-ns":
+        of = sample_openfoam_wind(
+            grid_x, grid_y, u_inf, v_inf,
+            campus["center_lat"], campus["center_lon"],
+            campus_key=campus.get("key", "gunn"),
+            require_direction=(flow_mode != "openfoam"),
+        )
+        if of is not None:
+            u_of, v_of = of
+            if building_mask is not None and building_mask.shape == u_of.shape:
+                u_of = u_of.copy(); v_of = v_of.copy()
+                u_of[building_mask] = 0.0
+                v_of[building_mask] = 0.0
+            return u_of, v_of, "openfoam-pimpleFoam"
+
+    mask = _rasterize_on_wind_mesh(campus) if building_mask is None or building_mask.shape != (WIND_GRID_SIZE, WIND_GRID_SIZE) else building_mask
+    u_w, v_w = solve_navier_stokes_cached(mask, u_inf, v_inf, WIND_DX, WIND_DY)
+    if grid_x.shape == u_w.shape:
+        u_out, v_out = u_w, v_w
+    else:
+        u_out = _resample_field(u_w, grid_x.shape[0])
+        v_out = _resample_field(v_w, grid_x.shape[0])
+    if building_mask is not None and building_mask.shape == u_out.shape:
+        u_out = u_out.copy(); v_out = v_out.copy()
+        u_out[building_mask] = 0.0
+        v_out[building_mask] = 0.0
+    return u_out, v_out, "ns"
+
+
+def _rasterize_on_wind_mesh(campus):
+    center_lat = campus["center_lat"]
+    center_lon = campus["center_lon"]
+    mplat = METERS_PER_DEG_LAT
+    mplon = 111320.0 * np.cos(np.radians(center_lat))
+    cache_path = campus_static_path(campus["key"], "detect_cache.json")
+    buildings = []
+    if os.path.exists(cache_path):
+        with open(cache_path) as f:
+            buildings = json.load(f).get("buildings", [])
+    return _rasterize_buildings(
+        buildings, center_lat, center_lon, mplat, mplon,
+        grid_x=WIND_X, grid_y=WIND_Y)
+
+
+def _resample_field(field: np.ndarray, n: int) -> np.ndarray:
+    """Bilinear-resample a 2D field onto an n×n grid."""
+    if field.shape == (n, n):
+        return field
+    from scipy.ndimage import zoom
+    return zoom(field, (n / field.shape[0], n / field.shape[1]), order=1)
+
+
+def _rasterize_buildings(detected_buildings, center_lat, center_lon, mplat, mplon,
+                         grid_x=None, grid_y=None):
     """Return a boolean grid mask that is True inside any detected building
     footprint. Polygons (lat/lng) are converted to local meters and tested
     against the concentration grid with a vectorized point-in-polygon test."""
-    mask = np.zeros_like(GRID_X, dtype=bool)
-    gx = GRID_X.ravel()
-    gy = GRID_Y.ravel()
+    if grid_x is None:
+        grid_x = GRID_X
+    if grid_y is None:
+        grid_y = GRID_Y
+    mask = np.zeros_like(grid_x, dtype=bool)
+    gx = grid_x.ravel()
+    gy = grid_y.ravel()
     inside = np.zeros(gx.shape, dtype=bool)
 
     for b in detected_buildings:
@@ -287,13 +383,33 @@ def _rasterize_buildings(detected_buildings, center_lat, center_lon, mplat, mplo
             j = i
         inside[idx] |= hit
 
-    mask = inside.reshape(GRID_X.shape)
+    mask = inside.reshape(grid_x.shape)
     return mask
 
 
 @app.route("/api/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok", "service": "CAM Backend"})
+
+
+@app.route("/api/feedback", methods=["GET"])
+def get_feedback():
+    """List visitor comments, newest first."""
+    limit = max(1, min(request.args.get("limit", 200, type=int), 500))
+    return jsonify({"comments": feedback_store.list_feedback(limit),
+                    "storage": feedback_store.storage_kind()})
+
+
+@app.route("/api/feedback", methods=["POST"])
+def post_feedback():
+    """Add a visitor comment: JSON {name?, topic?, message}."""
+    fields, error = feedback_store.validate(request.get_json(silent=True))
+    if error:
+        return jsonify({"error": error}), 400
+    client = (request.headers.get("X-Forwarded-For") or request.remote_addr or "?").split(",")[0].strip()
+    if feedback_store.rate_limited(client):
+        return jsonify({"error": "Too many comments in a short time. Please try again later."}), 429
+    return jsonify({"comment": feedback_store.add_feedback(fields)}), 201
 
 
 @app.route("/api/campuses", methods=["GET"])
@@ -338,8 +454,8 @@ def get_concentration():
                                                 resolve_receptor_height(),
                                                 flow_mode=resolve_flow_mode())
 
-    # Downsample for JSON transfer (every 4th point)
-    step = max(1, GRID_SIZE // 25)
+    # Downsample for JSON transfer (~100×100 preview)
+    step = max(1, GRID_SIZE // 100)
     sampled_c = concentration[::step, ::step]
     sampled_x = GRID_X[::step, ::step]
     sampled_y = GRID_Y[::step, ::step]
@@ -352,7 +468,8 @@ def get_concentration():
         "mean_concentration": float(np.mean(concentration)),
         "wind": wind_data,
         "current_day": current_day,
-        "grid_resolution_m": round(2 * GRID_EXTENT_X / GRID_SIZE, 1),
+        "grid_size": GRID_SIZE,
+        "grid_resolution_m": round(GRID_DX, 2),
     })
 
 
@@ -370,15 +487,11 @@ def _solve_campus_wind(campus, wind_data, flow_mode="ns"):
     if not detected_buildings:
         return None, None, None
     building_mask = _rasterize_buildings(
-        detected_buildings, center_lat, center_lon, mplat, mplon)
-    u_inf, v_inf = wind_components(wind_data["speed"], wind_data["direction"])
-    if flow_mode == "potential":
-        u_field, v_field = solve_potential_flow(building_mask, u_inf, v_inf)
-    else:
-        dx = 2.0 * GRID_EXTENT_X / (GRID_SIZE - 1)
-        dy = 2.0 * GRID_EXTENT_Y / (GRID_SIZE - 1)
-        u_field, v_field = solve_navier_stokes_cached(
-            building_mask, u_inf, v_inf, dx, dy)
+        detected_buildings, center_lat, center_lon, mplat, mplon,
+        grid_x=WIND_X, grid_y=WIND_Y)
+    u_field, v_field, used = _wind_on_grid(
+        campus, wind_data, flow_mode, WIND_X, WIND_Y, building_mask)
+    _solve_campus_wind.last_flow_model = used
     return u_field, v_field, building_mask
 
 
@@ -404,17 +517,24 @@ def get_wind_field():
     mplon = 111320.0 * np.cos(np.radians(center_lat))
 
     arrows = []
-    step = max(1, GRID_SIZE // 18)
-    for i in range(step // 2, GRID_SIZE, step):
-        for j in range(step // 2, GRID_SIZE, step):
+    ny, nx = u_field.shape
+    step = max(1, ny // 18)
+    for i in range(step // 2, ny, step):
+        for j in range(step // 2, nx, step):
             if building_mask is not None and building_mask[i, j]:
                 continue
             u = float(u_field[i, j]); v = float(v_field[i, j])
             speed = float(np.hypot(u, v))
             if speed < 0.2:
                 continue
-            lat = center_lat + GRID_Y[i, j] / mplat
-            lng = center_lon + GRID_X[i, j] / mplon
+            # Don't draw an arrow whose shaft immediately enters a building.
+            if building_mask is not None:
+                ni = min(max(i + int(round(v / speed)), 0), ny - 1)
+                nj = min(max(j + int(round(u / speed)), 0), nx - 1)
+                if building_mask[ni, nj]:
+                    continue
+            lat = center_lat + WIND_Y[i, j] / mplat
+            lng = center_lon + WIND_X[i, j] / mplon
             arrows.append({
                 "lat": round(lat, 6), "lng": round(lng, 6),
                 "u": round(u, 3), "v": round(v, 3),
@@ -422,15 +542,15 @@ def get_wind_field():
             })
 
     streamlines = []
-    seed_step = max(1, GRID_SIZE // 8)
-    for i in range(seed_step // 2, GRID_SIZE, seed_step):
-        for j in range(seed_step // 2, GRID_SIZE, seed_step):
+    seed_step = max(1, ny // 8)
+    for i in range(seed_step // 2, ny, seed_step):
+        for j in range(seed_step // 2, nx, seed_step):
             if building_mask is not None and building_mask[i, j]:
                 continue
-            sx, sy = float(GRID_X[i, j]), float(GRID_Y[i, j])
+            sx, sy = float(WIND_X[i, j]), float(WIND_Y[i, j])
             px, py, _, _ = trace_streamline(
                 sx, sy, u_field, v_field, GRID_EXTENT_X, GRID_EXTENT_Y,
-                ds=8.0, max_s=280.0,
+                ds=8.0, max_s=280.0, min_speed=0.2, solid=building_mask,
             )
             if px.size < 4:
                 continue
@@ -446,7 +566,7 @@ def get_wind_field():
         "arrows": arrows,
         "streamlines": streamlines,
         "wind": wind_data,
-        "flow_model": flow_mode,
+        "flow_model": getattr(_solve_campus_wind, "last_flow_model", flow_mode),
     })
 
 
@@ -469,33 +589,45 @@ def get_heatmap():
     meters_per_deg_lat = METERS_PER_DEG_LAT
     meters_per_deg_lon = 111320.0 * np.cos(np.radians(center_lat))
 
-    heatmap_points = []
-    step = max(1, GRID_SIZE // 40)
     # Use FIXED scale so spring peak = 1.0, summer shows as proportionally low
     max_c = FIXED_MAX_CONCENTRATION
+    # Every 2nd cell → 300×300 display grid (~2.1 m). Fine enough to show the
+    # 600×600 solve without sending 360k JSON weights.
+    step = 2
+    sampled = concentration[::step, ::step]
+    weights = np.clip(sampled / max_c, 0.0, 1.0)
+    weights[sampled <= 0.5] = 0.0
 
-    for i in range(0, GRID_SIZE, step):
-        for j in range(0, GRID_SIZE, step):
+    heatmap_points = []
+    point_step = max(step, GRID_SIZE // 75)
+    for i in range(0, GRID_SIZE, point_step):
+        for j in range(0, GRID_SIZE, point_step):
             c = concentration[i, j]
-            if c > 0.5:  # minimum threshold to show
-                lat = center_lat + GRID_Y[i, j] / meters_per_deg_lat
-                lng = center_lon + GRID_X[i, j] / meters_per_deg_lon
-                weight = min(c / max_c, 1.0)
+            if c > 0.5:
                 heatmap_points.append({
-                    "lat": round(lat, 7),
-                    "lng": round(lng, 7),
-                    "weight": round(weight, 4),
+                    "lat": round(center_lat + GRID_Y[i, j] / meters_per_deg_lat, 7),
+                    "lng": round(center_lon + GRID_X[i, j] / meters_per_deg_lon, 7),
+                    "weight": round(min(c / max_c, 1.0), 4),
                 })
 
     actual_max = float(np.max(concentration))
     return jsonify({
         "points": heatmap_points,
+        "grid": {
+            "weights": np.round(weights, 4).tolist(),
+            "west": round(center_lon - GRID_EXTENT_X / meters_per_deg_lon, 7),
+            "east": round(center_lon + GRID_EXTENT_X / meters_per_deg_lon, 7),
+            "south": round(center_lat - GRID_EXTENT_Y / meters_per_deg_lat, 7),
+            "north": round(center_lat + GRID_EXTENT_Y / meters_per_deg_lat, 7),
+        },
+        "grid_size": GRID_SIZE,
+        "grid_resolution_m": round(GRID_DX, 2),
         "max_concentration": round(actual_max, 2),
         "fixed_scale_max": FIXED_MAX_CONCENTRATION,
         "pct_of_peak": round(actual_max / FIXED_MAX_CONCENTRATION * 100, 1),
         "wind": wind_data,
         "active_species": get_active_species(current_day),
-        "flow_model": flow_mode,
+        "flow_model": getattr(compute_concentration_field, "last_flow_model", flow_mode),
     })
 
 

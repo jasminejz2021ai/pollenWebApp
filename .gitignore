@@ -28,6 +28,12 @@ docs/*.out
 .idea/
 .vscode/
 
+# Local feedback database (production uses DATABASE_URL)
+backend/data/feedback.db
+
+# Over GitHub's 100 MB file limit
+docs/movies/three_buildings_oak_pedestrian.mp4
+
 # ML model weights (large; download separately, not committed)
 backend/models/
 *.pth

@@ -16,7 +16,7 @@ so the field can stagnate on windward faces AND form a lee-side recirculating
 eddy. Potential flow cannot form that eddy.
 
 Honest limits:
-  - True atmospheric Reynolds numbers are O(10^6). A 5 m campus grid cannot
+  - True atmospheric Reynolds numbers are O(10^6). The ~3 m wind mesh cannot
     resolve that. We therefore solve at a moderate *effective* Re (~300) so
     that 2D wakes exist and stay stable on this mesh. The eddy *topology* is
     physical; the eddy *size/intensity* is a laminar analogue, not LES/RANS.

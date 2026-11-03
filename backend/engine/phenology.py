@@ -249,6 +249,39 @@ def _other_effective_emission(campus_key, current_day):
     return float(e)
 
 
+# Representative aerodynamic grain diameter (µm) and effective density (kg/m³).
+# Saccate grains (pine, cedar) carry air bladders, hence the low bulk density.
+GRAIN_PROPERTIES = {
+    "palm": (20.0, 1000.0),
+    "coast_live_oak": (20.0, 1050.0),
+    "valley_oak": (22.0, 1050.0),
+    "ginkgo": (30.0, 1000.0),
+    "california_black_walnut": (40.0, 1000.0),
+    "olive": (22.0, 1000.0),
+    "perennial_grass": (30.0, 1000.0),
+    "redwood": (30.0, 800.0),
+    "cedar": (45.0, 560.0),
+    "pine": (58.0, 550.0),
+    "eucalyptus": (20.0, 1000.0),
+    "chinese_elm": (28.0, 1000.0),
+    "sycamore": (20.0, 1020.0),
+}
+OTHER_GRAIN = (25.0, 1000.0)
+
+AIR_DYNAMIC_VISCOSITY = 1.81e-5  # Pa·s at 20 °C
+GRAVITY = 9.81
+
+
+def stokes_settling_velocity(diameter_um: float, density: float) -> float:
+    """Terminal settling velocity v_s = ρ_p d_p² g / (18 μ), in m/s."""
+    d = diameter_um * 1e-6
+    return density * d * d * GRAVITY / (18.0 * AIR_DYNAMIC_VISCOSITY)
+
+
+def settling_velocity(species_key: str) -> float:
+    return stokes_settling_velocity(*GRAIN_PROPERTIES.get(species_key, OTHER_GRAIN))
+
+
 def day_of_year(d: Optional[date] = None) -> int:
     """Get Julian day number (1-365/366) for a given date or today."""
     if d is None:
@@ -322,7 +355,7 @@ def build_flora_matrix(
     campus_key: Optional[str] = None,
 ) -> np.ndarray:
     """
-    Build the N×8 Flora Characteristic Matrix P for the dispersion engine.
+    Build the N×9 Flora Characteristic Matrix P for the dispersion engine.
 
     tree_locations: list of dicts with keys:
         x, y, species_key
@@ -334,8 +367,9 @@ def build_flora_matrix(
         tail genera rather than a single generic profile.
 
     Returns ndarray with columns:
-        [x, y, Q_base, potency_weight, start_day, end_day, peak_day, sigma_t]
+        [x, y, Q_base, potency_weight, start_day, end_day, peak_day, sigma_t, v_s]
 
+    v_s is the Stokes settling velocity (m/s) of the species' grains.
     The dispersion engine evaluates each row as
         effective = Q_base * potency_weight * Gamma(current_day; peak_day, sigma_t)
     gated by [start_day, end_day]. For "Other" rows we precompute the weighted
@@ -375,6 +409,7 @@ def build_flora_matrix(
                 366,                            # end_day
                 float(current_day),             # peak_day == today -> Gamma = 1
                 1e6,                            # huge sigma -> Gamma ~ 1
+                stokes_settling_velocity(*OTHER_GRAIN),
             ])
             continue
 
@@ -388,8 +423,9 @@ def build_flora_matrix(
             profile["end_day"],
             profile["peak_day"],
             profile["sigma_t"],
+            settling_velocity(species_key),
         ])
 
     if not rows:
-        return np.empty((0, 8))
+        return np.empty((0, 9))
     return np.array(rows)

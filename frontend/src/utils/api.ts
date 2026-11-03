@@ -73,9 +73,22 @@ export interface HeatmapPoint {
   weight: number;
 }
 
+export interface HeatmapGrid {
+  weights: number[][];
+  west: number;
+  east: number;
+  south: number;
+  north: number;
+}
+
 export interface HeatmapResponse {
   points: HeatmapPoint[];
+  grid?: HeatmapGrid;
+  grid_size?: number;
+  grid_resolution_m?: number;
+  flow_model?: string;
   max_concentration: number;
+  pct_of_peak?: number;
   wind: WindData;
   active_species: ActiveSpecies[];
 }
@@ -213,4 +226,36 @@ export async function fetchOptimalRoute(
 export async function fetchAdvisory(campus?: string, height?: number, test?: TestParams): Promise<Advisory> {
   const res = await fetch(`${API_BASE}/advisory${q(campus, height, test)}`);
   return res.json();
+}
+
+export type FeedbackTopic = 'general' | 'map' | 'simulations' | 'bug' | 'idea';
+
+export interface FeedbackComment {
+  id: number;
+  name: string;
+  topic: FeedbackTopic;
+  message: string;
+  created_at: string;
+}
+
+export async function fetchFeedback(): Promise<{ comments: FeedbackComment[]; storage: string }> {
+  const res = await fetch(`${API_BASE}/feedback`);
+  if (!res.ok) throw new Error(`Could not load comments (HTTP ${res.status})`);
+  return res.json();
+}
+
+export async function postFeedback(entry: {
+  name: string;
+  topic: FeedbackTopic;
+  message: string;
+  website?: string;
+}): Promise<FeedbackComment> {
+  const res = await fetch(`${API_BASE}/feedback`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(entry),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `Could not post comment (HTTP ${res.status})`);
+  return body.comment;
 }

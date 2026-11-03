@@ -1,4 +1,4 @@
-# Real-Time Campus Aeroallergen Dispersion Modeling Using Gaussian Plume Theory, Satellite-Based Vegetation Detection, and Interactive Web Visualization
+# Mapping Campus Aeroallergen Dispersion with a Building-Resolved 2D Navier–Stokes Model
 
 **Authors:** H. Gao  
 **Institution:** Gunn High School, Palo Alto, California  

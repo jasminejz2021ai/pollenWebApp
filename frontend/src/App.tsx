@@ -6,10 +6,32 @@ import ErrorBoundary from './components/ErrorBoundary';
 import AdvisoryBanner from './components/AdvisoryBanner';
 import SidePanel from './components/SidePanel';
 import TreeInfoCard from './components/TreeInfoCard';
+import SimulationsPage from './components/SimulationsPage';
+import FeedbackPage from './components/FeedbackPage';
+import { VIEWS } from './components/Header';
+import type { View } from './components/Header';
 import { fetchCampuses } from './utils/api';
 import type { FloraItem, Campus, TestParams } from './utils/api';
 
+function viewFromHash(): View {
+  const key = window.location.hash.replace(/^#\/?/, '');
+  return VIEWS.some((v) => v.key === key) ? (key as View) : 'map';
+}
+
 export default function App() {
+  const [view, setView] = useState<View>(viewFromHash);
+
+  useEffect(() => {
+    const onHash = () => setView(viewFromHash());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
+  const changeView = (v: View) => {
+    window.location.hash = `/${v}`;
+    setView(v);
+  };
+
   const [campuses, setCampuses] = useState<Campus[]>([]);
   const [campusKey, setCampusKey] = useState<string>('gunn');
   const [receptorHeight, setReceptorHeight] = useState<number>(1.5);
@@ -37,13 +59,41 @@ export default function App() {
     setSelectedTree(null);
   }, [campusKey]);
 
+  const header = (
+    <Header
+      view={view}
+      onViewChange={changeView}
+      weather={data.weather}
+      activeSpecies={data.activeSpecies}
+      campuses={campuses}
+      campusKey={campusKey}
+      onCampusChange={setCampusKey}
+      receptorHeight={receptorHeight}
+      onHeightChange={setReceptorHeight}
+    />
+  );
+
+  if (view !== 'map') {
+    return (
+      <div className="h-screen flex flex-col overflow-hidden">
+        {header}
+        <main className="flex-1 overflow-hidden">
+          {view === 'simulations' ? <SimulationsPage /> : <FeedbackPage />}
+        </main>
+      </div>
+    );
+  }
+
   if (data.loading) {
     return (
-      <div className="flex items-center justify-center h-screen bg-slate-50">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-emerald-600 mx-auto mb-4"></div>
-          <p className="text-slate-600 text-lg">Loading Campus AeroAllergen Map...</p>
-          <p className="text-slate-400 text-sm mt-2">Computing pollen dispersion field</p>
+      <div className="h-screen flex flex-col overflow-hidden">
+        {header}
+        <div className="flex-1 flex items-center justify-center bg-slate-50">
+          <div className="text-center">
+            <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-emerald-600 mx-auto mb-4"></div>
+            <p className="text-slate-600 text-lg">Loading Campus AeroAllergen Map...</p>
+            <p className="text-slate-400 text-sm mt-2">Computing pollen dispersion field</p>
+          </div>
         </div>
       </div>
     );
@@ -51,17 +101,20 @@ export default function App() {
 
   if (data.error) {
     return (
-      <div className="flex items-center justify-center h-screen bg-slate-50">
-        <div className="bg-white rounded-xl shadow-lg p-8 max-w-md text-center">
-          <div className="text-4xl mb-4">⚠</div>
-          <h2 className="text-xl font-bold text-slate-800 mb-2">Connection Error</h2>
-          <p className="text-slate-600 mb-4">{data.error}</p>
-          <button
-            onClick={data.refreshData}
-            className="bg-emerald-600 text-white px-6 py-2 rounded-lg hover:bg-emerald-700 transition"
-          >
-            Retry
-          </button>
+      <div className="h-screen flex flex-col overflow-hidden">
+        {header}
+        <div className="flex-1 flex items-center justify-center bg-slate-50">
+          <div className="bg-white rounded-xl shadow-lg p-8 max-w-md text-center">
+            <div className="text-4xl mb-4">⚠</div>
+            <h2 className="text-xl font-bold text-slate-800 mb-2">Connection Error</h2>
+            <p className="text-slate-600 mb-4">{data.error}</p>
+            <button
+              onClick={data.refreshData}
+              className="bg-emerald-600 text-white px-6 py-2 rounded-lg hover:bg-emerald-700 transition"
+            >
+              Retry
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -69,15 +122,7 @@ export default function App() {
 
   return (
     <div className="h-screen flex flex-col overflow-hidden">
-      <Header
-        weather={data.weather}
-        activeSpecies={data.activeSpecies}
-        campuses={campuses}
-        campusKey={campusKey}
-        onCampusChange={setCampusKey}
-        receptorHeight={receptorHeight}
-        onHeightChange={setReceptorHeight}
-      />
+      {header}
 
       {data.advisory?.advisory_message && (
         <AdvisoryBanner advisory={data.advisory} />
