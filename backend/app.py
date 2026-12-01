@@ -8,8 +8,11 @@ REST API providing:
 - Flora and building campus data
 """
 
+import ctypes
+import gc
 import os
 import json
+import sys
 import threading
 from collections import OrderedDict
 import numpy as np
@@ -40,6 +43,23 @@ from data.campus_data import get_campus, CAMPUSES, DEFAULT_CAMPUS
 
 app = Flask(__name__, static_folder='static', static_url_path='/static')
 CORS(app)
+
+try:
+    _malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim if sys.platform.startswith("linux") else None
+except (OSError, AttributeError):
+    _malloc_trim = None
+_HEAVY_ROUTES = ("/api/heatmap", "/api/advisory", "/api/wind-field", "/api/concentration",
+                 "/api/path-exposure", "/api/optimal-route")
+
+
+@app.after_request
+def _release_freed_memory(response):
+    # Render's free tier kills the instance at 512 MB; hand freed heap pages
+    # from grid-sized temporaries back to the OS after each heavy request.
+    if _malloc_trim is not None and request.path.startswith(_HEAVY_ROUTES):
+        gc.collect()
+        _malloc_trim(0)
+    return response
 
 # Grid configuration: covers the FULL map area for each campus.
 # Concentration / building mask / path dose use a 600×600 campus grid
@@ -164,7 +184,8 @@ for _key in CAMPUSES:
 _CONC_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()   # key -> (field, flow model)
 _CONC_LOCKS: dict = {}
 _CONC_GUARD = threading.Lock()
-_CONC_CACHE_SIZE = 32
+_CONC_CACHE_SIZE = 12
+_FIELD_COMPUTE = threading.Lock()
 
 
 def compute_concentration_field(campus: dict, wind_data: dict, current_day: int,
@@ -180,21 +201,25 @@ def compute_concentration_field(campus: dict, wind_data: dict, current_day: int,
         if key in _CONC_CACHE:
             _CONC_CACHE.move_to_end(key)
             field, compute_concentration_field.last_flow_model = _CONC_CACHE[key]
-            return field.copy()
+            return field.astype(float)
         lock = _CONC_LOCKS.setdefault(key, threading.Lock())
     with lock:
         with _CONC_GUARD:
             if key in _CONC_CACHE:
                 field, compute_concentration_field.last_flow_model = _CONC_CACHE[key]
-                return field.copy()
-        field = _compute_concentration_field(campus, wind_data, current_day, receptor_height,
-                                             use_potential_flow, flow_mode)
+                return field.astype(float)
+        # One field at a time: each holds several grid-sized arrays, and the
+        # free tier's fractional CPU gains nothing from computing them in parallel.
+        with _FIELD_COMPUTE:
+            field = _compute_concentration_field(campus, wind_data, current_day, receptor_height,
+                                                 use_potential_flow, flow_mode)
         with _CONC_GUARD:
-            _CONC_CACHE[key] = (field, getattr(compute_concentration_field, "last_flow_model", flow_mode))
+            _CONC_CACHE[key] = (field.astype(np.float32),
+                                getattr(compute_concentration_field, "last_flow_model", flow_mode))
             while len(_CONC_CACHE) > _CONC_CACHE_SIZE:
                 _CONC_CACHE.popitem(last=False)
             _CONC_LOCKS.pop(key, None)
-    return field.copy()
+    return field
 
 
 def _compute_concentration_field(campus: dict, wind_data: dict, current_day: int,
@@ -368,19 +393,29 @@ def _wind_on_grid(campus, wind_data, flow_mode, grid_x, grid_y, building_mask=No
     return u_out, v_out, "ns"
 
 
+_WIND_MASKS: dict = {}
+
+
 def _rasterize_on_wind_mesh(campus):
     center_lat = campus["center_lat"]
     center_lon = campus["center_lon"]
     mplat = METERS_PER_DEG_LAT
     mplon = 111320.0 * np.cos(np.radians(center_lat))
     cache_path = campus_static_path(campus["key"], "detect_cache.json")
+    mtime = os.path.getmtime(cache_path) if os.path.exists(cache_path) else 0.0
+    key = (campus["key"], mtime)
+    hit = _WIND_MASKS.get(key)
+    if hit is not None:
+        return hit.copy()
     buildings = []
     if os.path.exists(cache_path):
         with open(cache_path) as f:
             buildings = json.load(f).get("buildings", [])
-    return _rasterize_buildings(
+    mask = _rasterize_buildings(
         buildings, center_lat, center_lon, mplat, mplon,
         grid_x=WIND_X, grid_y=WIND_Y)
+    _WIND_MASKS[key] = mask
+    return mask.copy()
 
 
 def _resample_field(field: np.ndarray, n: int) -> np.ndarray:
@@ -436,7 +471,14 @@ def _rasterize_buildings(detected_buildings, center_lat, center_lon, mplat, mplo
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "CAM Backend"})
+    body = {"status": "ok", "service": "CAM Backend"}
+    try:
+        with open("/proc/self/status") as f:
+            rss_kb = next(int(line.split()[1]) for line in f if line.startswith("VmRSS:"))
+        body["rss_mb"] = round(rss_kb / 1024)
+    except (OSError, StopIteration):
+        pass
+    return jsonify(body)
 
 
 @app.route("/api/feedback", methods=["GET"])

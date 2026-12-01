@@ -29,6 +29,10 @@ PG_COEFFICIENTS = {
 }
 
 
+# Receptors evaluated per vectorised batch in the plume kernels.
+_RECEPTOR_CHUNK = 32768
+
+
 def wind_components(speed: float, direction_deg: float) -> Tuple[float, float]:
     """
     Convert meteorological wind speed and direction to u,v grid components.
@@ -126,35 +130,36 @@ def gaussian_plume(
     # Wind unit vector
     ux, uy = u / wind_mag, v / wind_mag
 
-    # Translate grid relative to source
-    dx = x_grid - source_x
-    dy = y_grid - source_y
-
-    # Rotate coordinates into wind-aligned frame
-    x_prime = dx * ux + dy * uy  # downwind distance
-    y_prime = -dx * uy + dy * ux  # crosswind distance
-
-    # Only compute where downwind > 0
-    concentration = np.zeros_like(x_grid, dtype=float)
-    mask = x_prime > 1.0
-
-    if not np.any(mask):
-        return concentration
-
-    sigma_y, sigma_z = dispersion_sigmas(x_prime[mask], stability_class)
-
-    # Gaussian plume formula
+    concentration = np.zeros(np.shape(x_grid), dtype=float)
+    out = concentration.ravel()
+    gx = np.ravel(x_grid); gy = np.ravel(y_grid)
     z = receptor_height
-    H, depletion = _straight_settling(
-        x_prime[mask], wind_mag, source_height, settling_velocity, stability_class)
 
-    lateral = np.exp(-0.5 * (y_prime[mask] ** 2) / (sigma_y**2))
-    vertical = np.exp(-0.5 * ((z - H) ** 2) / (sigma_z**2)) + np.exp(
-        -0.5 * ((z + H) ** 2) / (sigma_z**2)
-    )
+    # Chunked so a 600x600 grid never needs a dozen full-grid temporaries.
+    for c0 in range(0, gx.size, _RECEPTOR_CHUNK):
+        # Translate relative to the source and rotate into the wind frame
+        dx = gx[c0:c0 + _RECEPTOR_CHUNK] - source_x
+        dy = gy[c0:c0 + _RECEPTOR_CHUNK] - source_y
+        x_prime = dx * ux + dy * uy  # downwind distance
+        y_prime = -dx * uy + dy * ux  # crosswind distance
 
-    denom = 2.0 * np.pi * wind_mag * sigma_y * sigma_z
-    concentration[mask] = (emission_rate * depletion / denom) * lateral * vertical
+        # Only compute where downwind > 0
+        mask = x_prime > 1.0
+        if not np.any(mask):
+            continue
+        x_prime = x_prime[mask]
+
+        sigma_y, sigma_z = dispersion_sigmas(x_prime, stability_class)
+        H, depletion = _straight_settling(
+            x_prime, wind_mag, source_height, settling_velocity, stability_class)
+
+        lateral = np.exp(-0.5 * (y_prime[mask] ** 2) / (sigma_y**2))
+        vertical = np.exp(-0.5 * ((z - H) ** 2) / (sigma_z**2)) + np.exp(
+            -0.5 * ((z + H) ** 2) / (sigma_z**2)
+        )
+
+        denom = 2.0 * np.pi * wind_mag * sigma_y * sigma_z
+        out[c0:c0 + _RECEPTOR_CHUNK][mask] = (emission_rate * depletion / denom) * lateral * vertical
 
     return concentration
 
@@ -511,12 +516,16 @@ def gaussian_segmented_plume(
     u_field, v_field, grid_extent_x, grid_extent_y,
     source_height=6.0, receptor_height=1.5, stability_class="D",
     min_speed=0.5, solid=None, settling_velocity=0.0, ambient_uv=None,
-    max_s=520.0, return_tau=False, pad=90.0,
+    max_s=520.0, return_tau=False, pad=90.0, accumulate=None,
 ):
     """Gaussian segmented plume: centerline follows the (u,v) streamline.
 
     With return_tau, also returns each receptor's travel time from the source
     along the axis (inf where the plume does not reach), for release movies.
+
+    With accumulate (a float array shaped like x_grid), the plume is added into
+    it in place and None is returned, so superposing hundreds of trees does not
+    allocate a full grid per tree.
 
     A source whose own cell has no wind (canopy over a rooftop) starts its axis
     at the nearest flowing point within 20 m. A source with no wind data at all
@@ -536,10 +545,18 @@ def gaussian_segmented_plume(
         tx, ty, u_field, v_field, grid_extent_x, grid_extent_y,
         max_s=max_s, min_speed=min_speed, solid=solid,
     )
-    concentration = np.zeros_like(x_grid, dtype=float)
-    tau_grid = np.full(x_grid.size, np.inf)
+    if return_tau and accumulate is not None:
+        raise ValueError("return_tau and accumulate cannot be combined")
+    tau_grid = np.full(x_grid.size, np.inf) if return_tau else None
 
-    def result(c):
+    def result(idx=None, vals=None):
+        if accumulate is not None:
+            if idx is not None:
+                accumulate.ravel()[idx] += vals
+            return None
+        c = np.zeros(x_grid.shape)
+        if idx is not None:
+            c.ravel()[idx] = vals
         return (c, tau_grid.reshape(x_grid.shape)) if return_tau else c
 
     if px.size < 2:
@@ -551,10 +568,14 @@ def gaussian_segmented_plume(
         speed, wind_dir = _wind_speed_dir_from_uv(u, v)
         if speed < min_speed:
             speed = min_speed
-        return gaussian_plume(
+        straight = gaussian_plume(
             x_grid, y_grid, sx, sy, emission_rate, speed, wind_dir,
             source_height, receptor_height, stability_class, settling_velocity,
         )
+        if accumulate is None:
+            return straight
+        accumulate += straight
+        return None
 
     # Nearest point on the polyline. Only receptors within pad of the path's
     # bounding box are evaluated; the 90 m default covers ~2 sigma_y (class D)
@@ -565,17 +586,43 @@ def gaussian_segmented_plume(
         & (gy >= py.min() - pad) & (gy <= py.max() + pad)
     )
     if not np.any(near):
-        return result(concentration)
-    idx = np.where(near)[0]
-    gx = gx[idx]; gy = gy[idx]
+        return result()
+    idx_all = np.flatnonzero(near)
+    del near
     pU_c = np.maximum(pU, min_speed)
     tau = np.concatenate(([0.0], np.cumsum(np.diff(ps) * 0.5 * (1.0 / pU_c[1:] + 1.0 / pU_c[:-1]))))
     H_axis, dep_axis = settling_profile(ps, tau, source_height, settling_velocity, stability_class)
+    axis_tree = cKDTree(np.column_stack([px, py]))
 
+    # The band often covers most of the grid; evaluating it in chunks keeps the
+    # ~30 receptor-sized temporaries below a few MB instead of ~90 MB per tree.
+    hit_idx, hit_vals = [], []
+    for c0 in range(0, idx_all.size, _RECEPTOR_CHUNK):
+        idx = idx_all[c0:c0 + _RECEPTOR_CHUNK]
+        got = _segmented_chunk(
+            gx[idx], gy[idx], px, py, ps, pU_c, tau, H_axis, dep_axis, axis_tree,
+            emission_rate, receptor_height, stability_class, return_tau)
+        if got is None:
+            continue
+        valid, vals, tau_hit = got
+        if return_tau:
+            tau_grid[idx[valid]] = tau_hit
+        if accumulate is not None:
+            accumulate.ravel()[idx[valid]] += vals
+        else:
+            hit_idx.append(idx[valid]); hit_vals.append(vals)
+    if accumulate is not None or not hit_idx:
+        return result()
+    return result(np.concatenate(hit_idx), np.concatenate(hit_vals))
+
+
+def _segmented_chunk(gx, gy, px, py, ps, pU_c, tau, H_axis, dep_axis, axis_tree,
+                     emission_rate, receptor_height, stability_class, want_tau):
+    """Plume values for one chunk of receptors; None if none is downwind."""
     # Foot of the perpendicular on the two segments adjacent to the nearest
     # vertex. Snapping to the vertex itself would put up to ds/2 of along-axis
     # offset into y', which is comparable to σ_y near the source.
-    _, j = cKDTree(np.column_stack([px, py])).query(np.column_stack([gx, gy]))
+    _, j = axis_tree.query(np.column_stack([gx, gy]))
     best_n = np.full(gx.shape, np.inf)
     seg = np.zeros(gx.shape, dtype=int)
     frac = np.zeros(gx.shape)
@@ -598,8 +645,7 @@ def gaussian_segmented_plume(
     # Only downwind of the source, and ignore the first metre (singular).
     valid = s_hit > 1.0
     if not np.any(valid):
-        return result(concentration)
-    tau_grid[idx[valid]] = along(tau)[valid]
+        return None
 
     sigma_y, sigma_z = dispersion_sigmas(s_hit[valid], stability_class)
     z = receptor_height
@@ -610,10 +656,7 @@ def gaussian_segmented_plume(
     )
     denom = 2.0 * np.pi * U_hit[valid] * sigma_y * sigma_z
     vals = (emission_rate * along(dep_axis)[valid] / denom) * lateral * vertical
-
-    out = concentration.ravel()
-    out[idx[valid]] = vals
-    return result(out.reshape(x_grid.shape))
+    return valid, vals, (along(tau)[valid] if want_tau else None)
 
 
 def superpose_sources_varwind(
@@ -648,11 +691,12 @@ def superpose_sources_varwind(
         if effective_emission < 0.01:
             continue
 
-        total += gaussian_segmented_plume(
+        gaussian_segmented_plume(
             x_grid, y_grid, sx, sy, effective_emission,
             u_field, v_field, grid_extent_x, grid_extent_y,
             6.0, receptor_height, stability_class, min_speed,
             solid=solid, settling_velocity=v_s, ambient_uv=ambient_uv,
+            accumulate=total,
         )
 
     return total

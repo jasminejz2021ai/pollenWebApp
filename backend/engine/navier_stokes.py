@@ -405,7 +405,7 @@ def load_ns_fields(path: str) -> bool:
         u_hat, v_hat = data["u_hat"], data["v_hat"]
     for b in range(u_hat.shape[0]):
         key = (digest, b)
-        _NS_CACHE[key] = (u_hat[b].astype(float), v_hat[b].astype(float))
+        _NS_CACHE[key] = (u_hat[b].astype(np.float32), v_hat[b].astype(np.float32))
     return True
 
 
@@ -435,7 +435,7 @@ def solve_navier_stokes_cached(
     ang = np.radians(bin_id * dir_bin_deg)
     u_ref, v_ref = REF_SPEED * np.cos(ang), REF_SPEED * np.sin(ang)
     u, v = solve_navier_stokes(building_mask, u_ref, v_ref, dx, dy)
-    u_hat = u / REF_SPEED
-    v_hat = v / REF_SPEED
+    u_hat = (u / REF_SPEED).astype(np.float32)
+    v_hat = (v / REF_SPEED).astype(np.float32)
     _NS_CACHE[key] = (u_hat, v_hat)
     return u_hat * speed, v_hat * speed

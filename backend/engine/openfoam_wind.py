@@ -194,24 +194,47 @@ def sample_openfoam_wind(
     solved_from = min(fields, key=lambda d: _circ_diff(met_from, d))
     if require_direction and _circ_diff(met_from, solved_from) > DIR_TOL_DEG:
         return None
-    pack = _load_npz(fields[solved_from])
+    path = fields[solved_from]
+    pack = _load_npz(path)
+    key = (str(path), x_grid.shape, float(x_grid.flat[0]), float(x_grid.flat[-1]),
+           float(y_grid.flat[0]), float(y_grid.flat[-1]), center_lat, center_lon)
+    sampled = _SAMPLED.get(key)
+    if sampled is None:
+        sampled = _sample_pack(pack, x_grid, y_grid, center_lat, center_lon)
+        _SAMPLED[key] = sampled
+    scale = speed / max(float(pack["U_inf"]), 1e-6)
+    return np.multiply(sampled[0], scale, dtype=float), np.multiply(sampled[1], scale, dtype=float)
 
-    x_of, y_of = cam_xy_to_openfoam(x_grid, y_grid, center_lat, center_lon)
-    fx = (x_of - float(pack["x0"])) / float(pack["dx"])
-    fy = (y_of - float(pack["y0"])) / float(pack["dy"])
+
+_SAMPLED = {}
+
+
+def _sample_pack(pack, x_grid, y_grid, center_lat, center_lon, rows=64):
+    """Solved-speed (u, v) of one cache on the grid, as float32.
+
+    Done in row blocks: the bilinear lookup needs ~20 grid-sized temporaries.
+    """
     u_src = pack["u"].astype(float)
     v_src = pack["v"].astype(float)
-    # Nearest cache cell: NaN means an OpenFOAM building (cut from the mesh).
-    jn = np.clip(np.rint(fx).astype(int), 0, u_src.shape[1] - 1)
-    in_ = np.clip(np.rint(fy).astype(int), 0, u_src.shape[0] - 1)
-    inside_of_building = ~np.isfinite(u_src[in_, jn])
-    u = _bilinear(np.nan_to_num(u_src, nan=0.0), fx, fy)
-    v = _bilinear(np.nan_to_num(v_src, nan=0.0), fx, fy)
-    u[inside_of_building] = 0.0
-    v[inside_of_building] = 0.0
-    scale = speed / max(float(pack["U_inf"]), 1e-6)
-    u = np.nan_to_num(u, nan=0.0) * scale
-    v = np.nan_to_num(v, nan=0.0) * scale
+    u_fill = np.nan_to_num(u_src, nan=0.0)
+    v_fill = np.nan_to_num(v_src, nan=0.0)
+    u = np.empty(x_grid.shape, dtype=np.float32)
+    v = np.empty(x_grid.shape, dtype=np.float32)
+    for r0 in range(0, x_grid.shape[0], rows):
+        x_of, y_of = cam_xy_to_openfoam(
+            x_grid[r0:r0 + rows], y_grid[r0:r0 + rows], center_lat, center_lon)
+        fx = (x_of - float(pack["x0"])) / float(pack["dx"])
+        fy = (y_of - float(pack["y0"])) / float(pack["dy"])
+        # Nearest cache cell: NaN means an OpenFOAM building (cut from the mesh).
+        jn = np.clip(np.rint(fx).astype(int), 0, u_src.shape[1] - 1)
+        in_ = np.clip(np.rint(fy).astype(int), 0, u_src.shape[0] - 1)
+        inside_of_building = ~np.isfinite(u_src[in_, jn])
+        ub = _bilinear(u_fill, fx, fy)
+        vb = _bilinear(v_fill, fx, fy)
+        ub[inside_of_building] = 0.0
+        vb[inside_of_building] = 0.0
+        u[r0:r0 + rows] = np.nan_to_num(ub, nan=0.0)
+        v[r0:r0 + rows] = np.nan_to_num(vb, nan=0.0)
     return u, v
 
 
